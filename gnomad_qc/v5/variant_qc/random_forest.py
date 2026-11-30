@@ -70,6 +70,7 @@ def load_variant_qc_annotations_ht(
 
     This Table is created by the generate_variant_qc_annotations.py script and contains
     all annotations needed for RF training:
+
     - Info features (in `info` struct): AS_MQRankSum, AS_pab_max, AS_MQ, AS_QD,
       AS_ReadPosRankSum, AS_SOR, AS_FS
     - Non-info features: variant_type, allele_type, n_alt_alleles, was_mixed, has_star
