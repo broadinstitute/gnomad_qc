@@ -10,6 +10,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import hail as hl
+import hailtop.fs as hfs
 import numpy as np
 import pandas as pd
 from gnomad.resources.grch38.reference_data import telomeres_and_centromeres
@@ -317,9 +318,9 @@ def save_model_sklearn(
     :return: None.
     """
     logger.info("Saving model to %s", out_path)
-    if not overwrite and hl.hadoop_exists(out_path):
+    if not overwrite and hfs.exists(out_path):
         raise FileExistsError(f"{out_path} already exists and overwrite is not set.")
-    with hl.hadoop_open(out_path, "wb") as f:
+    with hfs.open(out_path, "wb") as f:
         pickle.dump(rf_model, f)
 
 
@@ -331,7 +332,7 @@ def load_model_sklearn(input_path: str) -> Dict[str, Any]:
     :return: scikit-learn RF model.
     """
     logger.info("Loading model from %s", input_path)
-    with hl.hadoop_open(input_path, "rb") as f:
+    with hfs.open(input_path, "rb") as f:
         # pickle.load needs exact-size reads; Hail's GCS stream returns short reads.
         return pickle.loads(f.read())
 
@@ -673,7 +674,7 @@ def add_model_to_run_list(
         **{k: ht_globals[k] for k in rf_output},
     )
 
-    with hl.hadoop_open(rf_run_path, "w") as f:
+    with hl.current_backend().fs.open(rf_run_path, "w") as f:
         json.dump(rf_runs, f)
 
 
