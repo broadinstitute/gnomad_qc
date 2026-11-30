@@ -332,7 +332,8 @@ def load_model_sklearn(input_path: str) -> Dict[str, Any]:
     """
     logger.info("Loading model from %s", input_path)
     with hl.hadoop_open(input_path, "rb") as f:
-        return pickle.load(f)
+        # pickle.load needs exact-size reads; Hail's GCS stream returns short reads.
+        return pickle.loads(f.read())
 
 
 def _get_string_indexer_labels(values: pd.Series) -> List[str]:
