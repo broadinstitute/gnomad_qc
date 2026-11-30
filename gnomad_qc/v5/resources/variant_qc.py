@@ -303,31 +303,6 @@ def get_rf_training(
     )
 
 
-def final_filter(
-    data_type: str = "genomes",
-    test: bool = False,
-    environment: str = "batch",
-) -> VersionedTableResource:
-    """
-    Get finalized variant QC filtering Table.
-
-    :param data_type: Whether to return 'exomes' or 'genomes' data. Default is genomes.
-    :param test: Whether to use a tmp path for variant QC tests. Default is False.
-    :param environment: Environment to use. Default is "batch". Must be one of "rwb",
-        "batch", or "dataproc".
-    :return: VersionedTableResource for final variant QC data.
-    """
-    return VersionedTableResource(
-        CURRENT_VARIANT_QC_RESULT_VERSION,
-        {
-            version: TableResource(
-                f"{_variant_qc_root(version, test=test, data_type=data_type, environment=environment)}/gnomad.{data_type}.v{version}.final_filter.ht"
-            )
-            for version in VARIANT_QC_RESULT_VERSIONS
-        },
-    )
-
-
 def run_batch(b: hb.Batch, description: str) -> None:
     """
     Run a Batch to completion and raise if it did not succeed.
