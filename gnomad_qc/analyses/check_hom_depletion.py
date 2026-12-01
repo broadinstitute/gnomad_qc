@@ -951,7 +951,6 @@ def annotate_sv_cnv_overlap(
     ht: hl.Table,
     sv_ht: hl.Table,
     use_grpmax: bool = True,  # DUP frequency: prefer max-over-ancestries AF
-    require_pass_sv: bool = False,  # if True, only consider PASS SVs
 ) -> hl.Table:
     """
     Annotate `ht.sv_cnv` with raw per-variant SV/CNV overlap evidence (no cutoffs).
@@ -969,9 +968,17 @@ def annotate_sv_cnv_overlap(
     `any(x >= t)` and `min_x < t` equals `any(x < t)`. Fallbacks for no-overlap
     variants are chosen to fail every such test (max -> 0, min -> 1).
 
+    All overlapping gain-capable SVs are counted regardless of FILTER.
+    `MULTIALLELIC` is itself a FILTER value in the gnomAD SV release, so a PASS-only
+    restriction would drop every mCNV. `sv_filters` carries each hit's FILTER set so
+    a caller can apply its own quality rule; `any_lowconf_dup` and
+    `any_gt_overdispersed` are surfaced separately because those two live in INFO,
+    not FILTER, and so are invisible to any FILTER-based check.
+
     `sv_cnv` struct fields:
       - n_overlaps            number of overlapping DUP/CNV SVs
       - sv_ids, svtypes       their ids and SVTYPEs
+      - sv_filters            their FILTER sets
       - max_dup_af            biallelic DUP: max GRPMAX_AF (fallback AF[0]) over hits
       - max_mcnv_gain_freq    mCNV: max frequency of gain states (CN>2)
       - max_mcnv_modal_cn     mCNV: max modal copy number
@@ -983,7 +990,6 @@ def annotate_sv_cnv_overlap(
     :param sv_ht: SV sites Table, e.g. from `import_sv_sites_ht`.
     :param use_grpmax: DUP frequency uses GRPMAX_AF (fallback AF[0]) if True, else
         AF[0].
-    :param require_pass_sv: if True, restrict to PASS SVs before computing overlaps.
     :return: `ht` with an added `sv_cnv` struct of raw overlap evidence.
     """
     rg = ht.locus.dtype.reference_genome
@@ -992,8 +998,6 @@ def annotate_sv_cnv_overlap(
     i0 = sv_ht.info
     sv = sv_ht.filter((i0.SVTYPE == "DUP") | (i0.SVTYPE == "CNV") | i0.MULTIALLELIC)
     sv = sv.filter(hl.is_defined(sv.info.END) & (sv.info.END > sv.locus.position))
-    if require_pass_sv:
-        sv = sv.filter(hl.len(sv.filters) == 0)
     info = sv.info
     is_mcnv = info.MULTIALLELIC
 
@@ -1032,6 +1036,7 @@ def annotate_sv_cnv_overlap(
         _gt_overdisp=hl.or_else(info.PESR_GT_OVERDISPERSION, False),
         _sv_id=sv.rsid,
         _svtype=info.SVTYPE,
+        _filters=hl.or_else(sv.filters, hl.empty_set(hl.tstr)),
     )
 
     # --- interval-key for one-to-many overlap, then annotate every SNV ---
@@ -1055,6 +1060,7 @@ def annotate_sv_cnv_overlap(
         "_gt_overdisp",
         "_sv_id",
         "_svtype",
+        "_filters",
     )
 
     # Checkpoint to avoid a decode NullPointerException in the interval join.
@@ -1074,6 +1080,7 @@ def annotate_sv_cnv_overlap(
             n_overlaps=hl.len(hits),
             sv_ids=hits.map(lambda s: s._sv_id),
             svtypes=hits.map(lambda s: s._svtype),
+            sv_filters=hits.map(lambda s: s._filters),
             max_dup_af=hl.or_else(hl.max(dup_hits.map(lambda s: s._dup_af)), 0.0),
             max_mcnv_gain_freq=hl.or_else(
                 hl.max(mcnv_hits.map(lambda s: s._gain_freq)), 0.0
