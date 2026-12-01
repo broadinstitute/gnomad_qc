@@ -684,7 +684,8 @@ def annotate_brava_cohort_carriers(
     reports "<40" (5-39); neither is summed. `cohorts_missing_counts` lists which of
     `cohorts_tested` lack usable counts, and `ac_suppressed` in `cohorts` separates
     AOU suppression from GEL blanks. Check `ancestries_counted` before reading
-    `<anc>_n_biallelic`. Cohort p-values are deliberately not surfaced.
+    `<anc>_n_biallelic`, and `plof_ancestries_counted` before the `plof_` sums.
+    Cohort p-values are deliberately not surfaced.
 
     :param ht: Hail Table containing `most_severe_gene_id` (Ensembl gene ID).
     :param pre_meta_path: Glob of the BRaVa pre-meta gene-bucket .tsv.gz chunks.
@@ -708,7 +709,6 @@ def annotate_brava_cohort_carriers(
         annotation=pm.ANNOTATION,
         ac=hl.parse_float64(pm.AC),
         ac_suppressed=pm.AC.startswith("<"),
-        ac_reported=(pm.AC != "") & (pm.AC != "NA"),
         n=hl.parse_int32(pm.N),
     )
 
@@ -718,11 +718,13 @@ def annotate_brava_cohort_carriers(
         ac=hl.agg.max(pm.ac),
         n=hl.agg.max(pm.n),
         ac_suppressed=hl.agg.any(pm.ac_suppressed),
-        ac_reported=hl.agg.any(pm.ac_reported),
     )
     pm = pm.annotate(
         n_biallelic=hl.int32(hl.or_else(pm.ac, 0.0)),
-        counts_missing=~pm.ac_reported | pm.ac_suppressed,
+        # A cohort has a usable count iff some trait reported a parseable AC. AOU
+        # suppresses below 40, so any number it does report is already the max over
+        # traits; GEL's blank AC never parses.
+        counts_missing=hl.is_missing(pm.ac),
     )
 
     def _ancestry_sums(mask_filter) -> dict:
@@ -763,22 +765,29 @@ def annotate_brava_cohort_carriers(
 
     rec = table_to_dict_expr(pm).get(ht.most_severe_gene_id)
 
+    def _ancestries_counted(mask: str) -> hl.expr.Expression:
+        """Ancestries with an interpretable carrier count for one mask."""
+        return hl.or_missing(
+            hl.is_defined(rec),
+            hl.set(
+                rec.cohorts.filter(
+                    lambda c: ~c.counts_missing & (c.annotation == mask)
+                ).map(lambda c: c.ancestry)
+            ),
+        )
+
     return ht.annotate(
         brava_carriers=hl.struct(
             gene_in_brava=hl.is_defined(rec),
             cohorts=rec.cohorts,
             cohorts_tested=rec.cohorts_tested,
             cohorts_missing_counts=rec.cohorts_missing_counts,
-            # Ancestries tested in at least one cohort that reports carrier counts,
-            # i.e. those for which `<anc>_n_biallelic` is interpretable.
-            ancestries_counted=hl.or_missing(
-                hl.is_defined(rec),
-                hl.set(
-                    rec.cohorts.filter(lambda c: ~c.counts_missing).map(
-                        lambda c: c.ancestry
-                    )
-                ),
-            ),
+            # Ancestries tested in at least one cohort that reports carrier
+            # counts, i.e. those for which the matching sums are interpretable.
+            # Per mask: pLoF counts are smaller than nonsynonymous ones and so are
+            # suppressed more often.
+            ancestries_counted=_ancestries_counted("nonsynonymous"),
+            plof_ancestries_counted=_ancestries_counted("pLoF"),
             **{
                 f"{anc}_n_biallelic": rec[f"{anc}_n_biallelic"]
                 for anc in BRAVA_ANCESTRIES
