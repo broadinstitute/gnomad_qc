@@ -25,7 +25,11 @@ from gnomad.resources.grch38.gnomad import (
     public_release,
     sv_sites_vcf_path,
 )
-from gnomad.resources.grch38.reference_data import clinvar
+from gnomad.resources.resource_utils import (
+    NO_CHR_TO_CHR_CONTIG_RECODING,
+    TableResource,
+    import_sites_vcf,
+)
 from gnomad.utils.filtering import filter_to_autosomes
 from gnomad.utils.vep import filter_vep_transcript_csqs_expr
 from hail.utils import new_temp_file
@@ -96,6 +100,13 @@ LASSEN_S5_PATH = (
 BRAVA_PRE_META_PATH = "gs://gnomad-kristen/hom_depletion/brava_pre_meta/*.tsv.gz"
 # Genetic ancestry labels used in the BRaVa cohort-level results.
 BRAVA_ANCESTRIES = ["afr", "amr", "eas", "eur", "sas"]
+# ClinVar weekly release used here, newer than the 2025-05-04 release that
+# `gnomad.resources.grch38.reference_data.clinvar` defaults to; see `get_clinvar`.
+CLINVAR_VERSION = "20261011"
+# Mirror of the CLINVAR_VERSION sites VCF, taken from
+# https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh38/weekly/, and the root the
+# Table imported from it is written to.
+CLINVAR_ROOT = "gs://gnomad-kristen/hom_depletion/clinvar"
 
 
 def get_readable_field_name(group: str) -> str:
@@ -358,7 +369,57 @@ def annotate_constraint(ht: hl.Table) -> hl.Table:
     )
 
 
-def annotate_clinvar(ht: hl.Table) -> hl.Table:
+def _import_clinvar_sites(**kwargs) -> hl.Table:
+    """
+    Import the ClinVar sites VCF as a Hail Table.
+
+    Mirrors `gnomad.resources.grch38.reference_data._import_clinvar`, except that VEP
+    is not run: only the ClinVar INFO fields are read here, and `vep_or_lookup_vep`
+    requires a VEP-enabled Dataproc cluster.
+
+    :param kwargs: Keyword arguments passed to `hl.import_vcf`.
+    :return: ClinVar sites Table.
+    """
+    ht = import_sites_vcf(**kwargs)
+
+    # Get around problematic single entry in alleles array in the ClinVar VCF.
+    return ht.filter(hl.len(ht.alleles) > 1)
+
+
+def get_clinvar(
+    root: str = CLINVAR_ROOT,
+    version: str = CLINVAR_VERSION,
+) -> TableResource:
+    """
+    Get ClinVar sites Table for a weekly release not available in gnomad_methods.
+
+    `gnomad.resources.grch38.reference_data.clinvar` has no release newer than
+    2025-05-04, so this pins a more recent one to pick up newer submissions. The
+    Table is not VEP annotated; see `_import_clinvar_sites`. Call `import_resource()`
+    on the returned resource to create the Table from the mirrored VCF.
+
+    :param root: Root path of the mirrored ClinVar sites VCF, and where the imported
+        Table is written. Both are named `clinvar_{version}`. Default is
+        `CLINVAR_ROOT`.
+    :param version: ClinVar release date, formatted YYYYMMDD. Default is
+        `CLINVAR_VERSION`.
+    :return: ClinVar sites TableResource.
+    """
+    return TableResource(
+        path=f"{root}/clinvar_{version}.ht",
+        import_func=_import_clinvar_sites,
+        import_args={
+            "path": f"{root}/clinvar_{version}.vcf.gz",
+            "force_bgz": True,
+            "contig_recoding": NO_CHR_TO_CHR_CONTIG_RECODING,
+            "skip_invalid_loci": True,
+            "min_partitions": 100,
+            "reference_genome": "GRCh38",
+        },
+    )
+
+
+def annotate_clinvar(ht: hl.Table, clinvar_root: str = CLINVAR_ROOT) -> hl.Table:
     """
     Annotate per-variant ClinVar clinical significance and phenotype (disease) info.
 
@@ -366,10 +427,15 @@ def annotate_clinvar(ht: hl.Table) -> hl.Table:
     (CLNSIG), and review status (CLNREVSTAT) for any ClinVar variant. Variants not
     present in ClinVar receive a missing `clinvar` struct.
 
+    Reads the pinned ClinVar release from `get_clinvar` rather than the older
+    default in `gnomad.resources.grch38.reference_data.clinvar`.
+
     :param ht: Hail Table keyed by locus/alleles.
+    :param clinvar_root: Root path of the mirrored ClinVar resource. Default is
+        `CLINVAR_ROOT`.
     :return: Hail Table with a `clinvar` struct annotation.
     """
-    clinvar_ht = clinvar.ht()
+    clinvar_ht = get_clinvar(clinvar_root).ht()
 
     clinvar_row = clinvar_ht[ht.key]
     info = clinvar_row.info
