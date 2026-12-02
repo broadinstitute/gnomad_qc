@@ -17,15 +17,14 @@ from gnomad_qc.v5.resources.basics import (
     get_checkpoint_path,
     get_logging_path,
 )
+from gnomad_qc.v5.resources.constants import AOU_WGS_AUX_BUCKET
 from gnomad_qc.v5.resources.meta import get_project_meta, get_sample_id_collisions
 
 logging.basicConfig(format="%(levelname)s (%(name)s %(lineno)s): %(message)s")
 logger = logging.getLogger("merge_project_meta")
 logger.setLevel(logging.INFO)
 
-AOU_AUXILIARY_DATA_BUCKET = (
-    "gs://fc-aou-datasets-controlled/v8/wgs/short_read/snpindel/aux"
-)
+AOU_AUXILIARY_DATA_BUCKET = f"gs://{AOU_WGS_AUX_BUCKET}"
 FINAL_SCHEMA_FIELDS_AND_TYPES = {
     "s": hl.tstr,
     "age": hl.tint,
