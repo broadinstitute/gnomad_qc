@@ -1034,23 +1034,21 @@ def annotate_sv_cnv_overlap(
     observed -- a fake hom deficit. DEL is excluded on purpose (hemizygous loss is a
     different mechanism).
 
-    No thresholds are applied and no rows are removed: this is annotation only. The
-    fields are maxima/minima over the overlapping SVs, so a downstream caller can
-    reproduce any per-SV `any(...)` test exactly -- `max_x >= t` equals
+    No thresholds are applied and no rows are dropped from `ht`: this is annotation
+    only. The fields are maxima/minima over the overlapping SVs, so a downstream
+    caller can reproduce any per-SV `any(...)` test exactly -- `max_x >= t` equals
     `any(x >= t)` and `min_x < t` equals `any(x < t)`. Fallbacks for no-overlap
     variants are chosen to fail every such test (max -> 0, min -> 1).
 
-    All overlapping gain-capable SVs are counted regardless of FILTER.
-    `MULTIALLELIC` is itself a FILTER value in the gnomAD SV release, so a PASS-only
-    restriction would drop every mCNV. `sv_filters` carries each hit's FILTER set so
-    a caller can apply its own quality rule; `any_lowconf_dup` and
-    `any_gt_overdispersed` are surfaced separately because those two live in INFO,
-    not FILTER, and so are invisible to any FILTER-based check.
+    Only PASS SVs are used as evidence: a filtered call is not reliable enough to
+    explain away an apparent hom deficit, so every field below is already restricted
+    to PASS hits. `any_lowconf_dup` and `any_gt_overdispersed` are surfaced
+    separately because those two live in INFO, not FILTER, and so survive the PASS
+    restriction.
 
     `sv_cnv` struct fields:
       - n_overlaps            number of overlapping DUP/CNV SVs
       - sv_ids, svtypes       their ids and SVTYPEs
-      - sv_filters            their FILTER sets
       - max_dup_af            biallelic DUP: max GRPMAX_AF (fallback AF[0]) over hits
       - max_mcnv_gain_freq    mCNV: max frequency of gain states (CN>2)
       - max_mcnv_modal_cn     mCNV: max modal copy number
@@ -1070,6 +1068,9 @@ def annotate_sv_cnv_overlap(
     i0 = sv_ht.info
     sv = sv_ht.filter((i0.SVTYPE == "DUP") | (i0.SVTYPE == "CNV") | i0.MULTIALLELIC)
     sv = sv.filter(hl.is_defined(sv.info.END) & (sv.info.END > sv.locus.position))
+    # `filters` is missing (not empty) when a record carries no FILTER info, which
+    # counts as PASS here.
+    sv = sv.filter(hl.len(hl.or_else(sv.filters, hl.empty_set(hl.tstr))) == 0)
     info = sv.info
     is_mcnv = info.MULTIALLELIC
 
@@ -1108,7 +1109,6 @@ def annotate_sv_cnv_overlap(
         _gt_overdisp=hl.or_else(info.PESR_GT_OVERDISPERSION, False),
         _sv_id=sv.rsid,
         _svtype=info.SVTYPE,
-        _filters=hl.or_else(sv.filters, hl.empty_set(hl.tstr)),
     )
 
     # --- interval-key for one-to-many overlap, then annotate every SNV ---
@@ -1132,7 +1132,6 @@ def annotate_sv_cnv_overlap(
         "_gt_overdisp",
         "_sv_id",
         "_svtype",
-        "_filters",
     )
 
     # Checkpoint to avoid a decode NullPointerException in the interval join.
@@ -1152,7 +1151,6 @@ def annotate_sv_cnv_overlap(
             n_overlaps=hl.len(hits),
             sv_ids=hits.map(lambda s: s._sv_id),
             svtypes=hits.map(lambda s: s._svtype),
-            sv_filters=hits.map(lambda s: s._filters),
             max_dup_af=hl.or_else(hl.max(dup_hits.map(lambda s: s._dup_af)), 0.0),
             max_mcnv_gain_freq=hl.or_else(
                 hl.max(mcnv_hits.map(lambda s: s._gain_freq)), 0.0
