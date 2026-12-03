@@ -1072,7 +1072,12 @@ def annotate_sv_cnv_overlap(
     # counts as PASS here.
     sv = sv.filter(hl.len(hl.or_else(sv.filters, hl.empty_set(hl.tstr))) == 0)
     info = sv.info
-    is_mcnv = info.MULTIALLELIC
+    # Sort on SVTYPE as well as the flag: some mCNV records carry no `MULTIALLELIC`
+    # flag (2 PASS sites in v4.1, both >1 Mb). Both routes mean a multiallelic
+    # copy-number call, whose frequencies live in CN_STATUS/CN_FREQ and not AF, so
+    # sorting on the flag alone sends them down the DUP branch where their missing
+    # AF reads as no evidence. `~is_mcnv` is then exactly "biallelic DUP".
+    is_mcnv = hl.or_else((info.SVTYPE == "CNV") | info.MULTIALLELIC, False)
 
     # --- biallelic DUP frequency (grpmax, falling back to AF[0]); safe on empty AF ---
     af0 = hl.if_else(hl.len(info.AF) > 0, info.AF[0], hl.missing(hl.tfloat64))
