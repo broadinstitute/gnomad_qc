@@ -126,11 +126,17 @@ def table_to_dict_expr(ht: hl.Table) -> hl.expr.DictExpression:
     Looking up a gene table this way avoids the re-key of the variant table by gene
     (and back) that a join on a non-key field requires.
 
+    The dict type is taken from `ht` rather than imputed from the collected Python
+    values. A field that is missing in every row (e.g. constraint's
+    `constraint_flags`) collects as a list of `None`, which `hl.literal` cannot
+    impute a type for.
+
     :param ht: Table keyed by a single field, small enough to broadcast.
     :return: Dict expression mapping each key to its row value (non-key fields).
     """
-    return ht.aggregate(
-        hl.dict(hl.agg.collect((ht.key[0], ht.row_value))), _localize=False
+    return hl.literal(
+        ht.aggregate(hl.dict(hl.agg.collect((ht.key[0], ht.row_value)))),
+        dtype=hl.tdict(ht.key[0].dtype, ht.row_value.dtype),
     )
 
 
