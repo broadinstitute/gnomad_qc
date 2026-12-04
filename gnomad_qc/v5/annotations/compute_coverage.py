@@ -659,7 +659,8 @@ def compute_all_release_stats_per_ref_site(
         reducible_aggs={"AN"},
         entry_agg_group_membership=entry_agg_group_membership,
         sex_karyotype_field=(None if sex_karyotype_field is None else "sex_karyotype"),
-        # v4.1's AN used the pre-0.9.1 het-ref AB reading, so the subtraction must too.
+        # v4.1's AN used the het-ref AB reading of gnomad_methods before 0.9.1, so the
+        # subtraction must too.
         legacy_het_ab=project == "gnomad",
     )
 

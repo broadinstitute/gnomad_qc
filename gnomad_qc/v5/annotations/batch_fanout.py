@@ -1177,6 +1177,11 @@ def union_and_write_hts(
         coalesce_to,
     )
     hts = [hl.read_table(p) for p in input_paths]
+    if coalesce_to is not None:
+        # The union builds a context per input per output partition before a later
+        # coalesce applies, so each input is coalesced to its share first.
+        per_input = max(1, coalesce_to // len(hts))
+        hts = [ht.naive_coalesce(per_input) for ht in hts]
     merged = hl.Table.union(*hts)
     if same_globals and len(hts) > 1:
         first = merged.globals.select(*same_globals)

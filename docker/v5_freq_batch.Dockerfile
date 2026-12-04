@@ -3,6 +3,8 @@ FROM hailgenetics/hail:0.2.137-py3.11
 # g++ is only needed at build time (annoy, a gnomad_methods dependency, compiles
 # from source); install, build, and remove it in one layer to keep the image small.
 # curl stays: the relay setup command uses it to pull gnomad_methods / gnomad_qc.
+# The gnomad_methods installed here only brings in its dependencies; relays run the
+# copy they pull.
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends g++ curl && \
     pip install --quiet --no-cache-dir \

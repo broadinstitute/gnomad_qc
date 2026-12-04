@@ -3,8 +3,8 @@ Generate gnomAD v5 genome frequencies.
 
 gnomAD v5 adds no new gnomAD samples, so ``--process-gnomad`` reuses the v4 counts:
 it computes AC, AN, homozygote counts and age histograms for the samples that
-withdrew consent after v4 and subtracts them, and keeps the v4 adj quality histograms
-as they are.
+withdrew consent after v4 and subtracts them, and keeps v4's adj quality histograms
+of the alt carriers as they are.
 All of Us (AoU) via ``--process-aou`` aggregates AC, homozygote counts and histograms
 from the AoU VDS variant data. ``--merge-datasets`` combines the two tables, takes
 AoU's AN, and gnomAD's for variants gnomAD lacks, from the all-sites AN release
@@ -31,11 +31,11 @@ import argparse
 import logging
 from collections.abc import Callable
 from functools import partial
-from typing import Any
+from typing import Any, Optional
 
 import hail as hl
 from gnomad.resources.grch38.gnomad import GEN_ANC_GROUPS_TO_REMOVE_FOR_GRPMAX
-from gnomad.sample_qc.sex import adjust_sex_ploidy, adjusted_sex_ploidy_expr
+from gnomad.sample_qc.sex import adjust_sex_ploidy
 from gnomad.utils.annotations import (
     _read_reduction_globals,
     age_hists_expr,
@@ -117,6 +117,9 @@ DEFAULT_BATCH_IMAGE = (
     "us-central1-docker.pkg.dev/broad-mpg-gnomad/images/v5_freq_batch:0.2.137"
 )
 AGE_HIST_BINS = (30, 80, 10)
+# Dropped from both datasets: AoU's would count only the samples with an entry at the
+# variant, and the all-sample gq_hist_all is built per site by compute_coverage.py.
+ALL_SAMPLE_QUAL_HISTS = ("gq_hist_all", "dp_hist_all")
 
 
 # ---------------------------------------------------------------------------
@@ -196,8 +199,8 @@ def _carrier_hists(c: hl.expr.StructExpression) -> hl.expr.StructExpression:
     """
     Quality and age histogram aggregators over the carriers of one split row.
 
-    v5 keeps only the adj quality histograms; passing ``adj_expr`` would also build
-    the raw ones.
+    v5 keeps only the adj quality histograms of the alt carriers; passing
+    ``adj_expr`` would also build the raw ones.
 
     :param c: Carrier struct with ``GT``, ``GQ``, ``AD``, ``adj`` and ``age``.
     :return: Struct of ``qual_hists`` and ``age_hists`` aggregators.
@@ -210,7 +213,7 @@ def _carrier_hists(c: hl.expr.StructExpression) -> hl.expr.StructExpression:
                 gq_expr=c.GQ,
                 dp_expr=hl.sum(c.AD),
                 ab_expr=c.AD[1] / hl.sum(c.AD),
-            ),
+            ).drop(*ALL_SAMPLE_QUAL_HISTS),
         ),
         age_hists=age_hists_expr(c.adj, c.GT, c.age),
     )
@@ -424,11 +427,11 @@ def _prepare_aou_vds(
     release = _release_meta("aou", environment)
     m = release[vmt.col_key]
     vmt = vmt.select_cols(sex_karyotype=m.sex_karyotype, age=m.age)
-    if skip_sex_ploidy:
-        lgt = vmt.LGT
-    else:
-        lgt = adjusted_sex_ploidy_expr(vmt.locus, vmt.LGT, vmt.sex_karyotype)
-    vmt = vmt.select_entries(LGT=lgt, GQ=vmt.GQ, LAD=vmt.LAD, LA=vmt.LA)
+    vmt = vmt.select_entries("LGT", "GQ", "LAD", "LA")
+    if not skip_sex_ploidy:
+        vmt = adjust_sex_ploidy(
+            vmt, vmt.sex_karyotype, xy_str="XY", xx_str="XX", gt_field="LGT"
+        )
     vmt = annotate_adj_no_dp(vmt)
     gg = group_membership_ht.index_globals()
     return vmt.select_globals(
@@ -518,8 +521,8 @@ def _sparse_split_strata_and_hists(
 
 
 def _region_read_intervals(
-    test_region: list[str] | None, read_subintervals: int | None
-) -> list[hl.utils.Interval] | None:
+    test_region: Optional[list[str]], read_subintervals: Optional[int]
+) -> Optional[list[hl.utils.Interval]]:
     """
     Turn ``--test-region`` strings into read intervals, tiled for parallelism.
 
@@ -537,9 +540,9 @@ def process_aou_dataset(
     environment: str,
     test: bool = False,
     test_vds: bool = False,
-    test_partitions: int | None = None,
-    chrom: str | None = None,
-    read_intervals: list[hl.utils.Interval] | None = None,
+    test_partitions: Optional[int] = None,
+    chrom: Optional[str] = None,
+    read_intervals: Optional[list[hl.utils.Interval]] = None,
 ) -> hl.Table:
     """
     Compute AoU per-stratum AC and homozygote counts and histograms over carriers.
@@ -603,8 +606,8 @@ def process_aou_dataset(
 
 def _prepare_consent_mt(
     test_vds: bool = False,
-    test_partitions: int | None = None,
-    chrom: str | None = None,
+    test_partitions: Optional[int] = None,
+    chrom: Optional[str] = None,
 ) -> hl.MatrixTable:
     """
     Load, split and densify the samples that withdrew consent after v4.
@@ -723,14 +726,15 @@ def _subtract_consent(
     age-histogram bin can only go negative where a withdrawn genotype v4 never counted
     is subtracted; it is set to 0, as v4 did for the samples it subtracted.
     ``n_negative_set_to_zero`` counts the strata whose AC or homozygote count was set
-    to 0, and ``n_an_below_ac`` the strata left with AN below AC.
+    to 0, ``n_an_set_to_zero`` those whose AN was, and ``n_an_below_ac`` the strata
+    left with AN below AC.
 
     :param v4_ht: v4 release table with ``freq`` of ``AC`` / ``AN`` /
         ``homozygote_count`` structs.
     :param consent_ht: Table from :func:`_consent_freq_ht`.
     :param consent_an_ht: All-sites AN of the withdrawn samples, keyed by locus.
     :return: v4 table with ``freq``, ``histograms.age_hists`` and the strata
-        globals updated, and ``n_negative_set_to_zero`` and ``n_an_below_ac`` added.
+        globals updated, and the three counts above added.
     """
     # The diff drops withdrawn strata v4 lacks without an error, so check first.
     v4_meta = hl.eval(v4_ht.freq_meta)
@@ -770,13 +774,14 @@ def _subtract_consent(
         [g.consent_freq_meta, g.freq_meta],
         operation="diff",
         set_negatives_to_zero=True,
-        struct_fields=["AC", "homozygote_count"],
+        struct_fields=["AC", "AN", "homozygote_count"],
     )
     ht = ht.annotate(
         freq=freq,
         n_negative_set_to_zero=hl.len(
             excess.filter(lambda x: (x.AC > 0) | (x.homozygote_count > 0))
         ),
+        n_an_set_to_zero=hl.len(excess.filter(lambda x: x.AN > 0)),
         n_an_below_ac=hl.len(freq.filter(lambda x: x.AC > x.AN)),
         histograms=ht.histograms.annotate(
             age_hists=_merge_hist_struct(
@@ -795,8 +800,8 @@ def process_gnomad_dataset(
     an_environment: str,
     test: bool = False,
     test_vds: bool = False,
-    test_partitions: int | None = None,
-    chrom: str | None = None,
+    test_partitions: Optional[int] = None,
+    chrom: Optional[str] = None,
 ) -> hl.Table:
     """
     Build the gnomAD v5 count and histogram table from the v4 release.
@@ -810,7 +815,8 @@ def process_gnomad_dataset(
     :param chrom: Single contig; the v4 table is scoped to it so a per-contig output
         holds only that contig.
     :return: Table with ``freq`` (``AC`` / ``AN`` / ``homozygote_count`` per
-        stratum), ``histograms``, ``n_negative_set_to_zero`` and ``n_an_below_ac``.
+        stratum), ``histograms``, ``n_negative_set_to_zero``, ``n_an_set_to_zero``
+        and ``n_an_below_ac``.
     """
     v4_ht = release_sites(data_type="genomes").ht()
     # The HGDP/1KG subset strata have no all-sites AN to merge with AoU, so v5 drops
@@ -828,7 +834,10 @@ def process_gnomad_dataset(
         freq=arrays["freq"].map(lambda f: f.select("AC", "AN", "homozygote_count")),
         # v4 copied these from the v3.1.2 release, so variants new in v4 have none.
         # Only the age histograms are adjusted for the withdrawn samples, below.
-        histograms=v4_ht.histograms.drop("raw_qual_hists"),
+        histograms=v4_ht.histograms.select(
+            qual_hists=v4_ht.histograms.qual_hists.drop(*ALL_SAMPLE_QUAL_HISTS),
+            age_hists=v4_ht.histograms.age_hists,
+        ),
     ).select_globals(
         freq_meta=freq_meta,
         freq_meta_sample_count=arrays["freq_meta_sample_count"],
@@ -872,9 +881,11 @@ def select_final_dataset_fields(ht: hl.Table, dataset: str = "gnomad") -> hl.Tab
         if dataset == "aou":
             # Only AoU has downsamplings; the v4 genomes release carries none.
             final_globals.append("downsamplings")
-        # --process-gnomad reports both after the write; the merge drops them.
+        # --process-gnomad reports these after the write; the merge drops them.
         fields = (
-            ["n_negative_set_to_zero", "n_an_below_ac"] if dataset == "gnomad" else []
+            ["n_negative_set_to_zero", "n_an_set_to_zero", "n_an_below_ac"]
+            if dataset == "gnomad"
+            else []
         )
         return ht.select("freq", "histograms", *fields).select_globals(*final_globals)
     ht = ht.annotate_globals(
@@ -985,7 +996,8 @@ def merge_gnomad_and_aou_frequencies(
     an_expr = hl.array([_joint_an(j) for j in range(n_joint)]).extend(
         hl.literal(an_idx[n_joint:]).map(lambda i: hl.int32(an[i]))
     )
-    ht = ht.annotate(
+    # select, so the per-dataset fields are not carried into the merge's checkpoint.
+    ht = ht.select(
         freq=hl.zip(ac_hom, an_expr).map(
             lambda x: hl.struct(
                 AC=x[0].AC,
@@ -1073,7 +1085,7 @@ def calculate_faf_and_grpmax_annotations(ht: hl.Table) -> hl.Table:
 
 
 def _load_chunk_layout(
-    an_environment: str, test: bool, n_chunks: int | None
+    an_environment: str, test: bool, n_chunks: Optional[int]
 ) -> tuple[dict[str, Any], str]:
     """
     Load the layout coverage wrote beside the AN table, folded by ``--n-chunks``.
@@ -1148,7 +1160,7 @@ def _relay_flags(args: argparse.Namespace, chunk: bool) -> str:
 def _relay_context(
     args: argparse.Namespace,
 ) -> tuple[
-    tuple[str, str], str, str, Callable[[str, list[RelayJobSpec], str], int | None]
+    tuple[str, str], str, str, Callable[[str, list[RelayJobSpec], str], Optional[int]]
 ]:
     """
     Return the commits, setup command, script and submitter every relay shares.
@@ -1200,7 +1212,7 @@ def _orchestrate_freq_fanout(args: argparse.Namespace, ht_path: str) -> None:
             ),
         )
 
-    run_chunk_fanout(
+    missing = run_chunk_fanout(
         ht_path,
         intervals_hash,
         eligible,
@@ -1216,7 +1228,13 @@ def _orchestrate_freq_fanout(args: argparse.Namespace, ht_path: str) -> None:
         app_name=args.app_name,
         overwrite=args.overwrite,
         dry_run=args.batch_dry_run,
+        retry_passes=args.fanout_retry_passes,
     )
+    if missing:
+        raise SystemExit(
+            f"{len(missing)} chunk(s) still missing after the fan-out (first:"
+            f" {missing[:5]}); rerun --use-batch-fanout to retry them."
+        )
 
 
 def _run_freq_chunk(args: argparse.Namespace) -> None:
@@ -1426,9 +1444,18 @@ def main(args):
             )
             ht.write(gnomad_freq.path, overwrite=args.overwrite)
             ht = gnomad_freq.ht()
-            n_neg, n_an_below_ac = ht.aggregate(
-                (hl.agg.sum(ht.n_negative_set_to_zero), hl.agg.sum(ht.n_an_below_ac))
+            n_neg, n_an_zeroed, n_an_below_ac = ht.aggregate(
+                (
+                    hl.agg.sum(ht.n_negative_set_to_zero),
+                    hl.agg.sum(ht.n_an_set_to_zero),
+                    hl.agg.sum(ht.n_an_below_ac),
+                )
             )
+            if n_an_zeroed:
+                logger.warning(
+                    "%d variant strata had a withdrawn AN above v4's; set to 0.",
+                    n_an_zeroed,
+                )
             if n_an_below_ac:
                 logger.warning(
                     "%d variant strata have AN below AC after the subtraction.",
@@ -1681,8 +1708,8 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Fold neighbouring coverage chunks into about this many freq jobs to cut"
-            " per-job overhead; results are unchanged. Default: one job per coverage"
-            " chunk."
+            " per-job overhead; results are unchanged. --merge-freq-chunks needs the"
+            " same value to find the chunks. Default: one job per coverage chunk."
         ),
     )
     env_group.add_argument(
@@ -1728,18 +1755,36 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         "--wave-size",
         type=int,
         default=1000,
-        help="Chunks per sequential wave, bounding concurrent relays. <=0 means one wave. Default 1000.",
+        help=(
+            "Chunks per sequential wave, bounding concurrent relays. <=0 means one"
+            " wave. Default 1000."
+        ),
+    )
+    fanout.add_argument(
+        "--fanout-retry-passes",
+        type=int,
+        default=1,
+        help=(
+            "Re-dispatch passes for chunks still missing after the last wave. A pass"
+            " starts only after every earlier relay has exited. 0 disables. Default 1."
+        ),
     )
     fanout.add_argument(
         "--chunk-driver-cores",
         type=int,
         default=1,
-        help="Cores for each chunk's QoB driver; it only builds the query, so 1 is enough.",
+        help=(
+            "Cores for each chunk's QoB driver; it only builds the query, so 1 is"
+            " enough."
+        ),
     )
     fanout.add_argument(
         "--chunk-driver-memory",
         default="highmem",
-        help="Memory class for each chunk's QoB driver; highmem is the smallest that compiles the query.",
+        help=(
+            "Memory class for each chunk's QoB driver; highmem is the smallest that"
+            " compiles the query."
+        ),
     )
     fanout.add_argument(
         "--chunk-worker-cores",
@@ -1773,7 +1818,11 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         "--n-partitions",
         type=int,
         default=None,
-        help="Partitions of the final merged or assembled HT. Default: no coalesce.",
+        help=(
+            "Partitions of the final merged or assembled HT. Default: the final job"
+            " does not coalesce. Intermediate merge jobs always write one partition"
+            " per input."
+        ),
     )
     fanout.add_argument(
         "--merge-cpu", type=int, default=4, help="CPU per merge job. Default 4."
@@ -1801,7 +1850,10 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
     fanout.add_argument(
         "--batch-remote-tmpdir",
         default=None,
-        help="gs:// scratch for the Batch ServiceBackend. Default: Hail's configured one.",
+        help=(
+            "gs:// scratch for the Batch ServiceBackend. Default: Hail's configured"
+            " one."
+        ),
     )
     fanout.add_argument(
         "--methods-branch",
