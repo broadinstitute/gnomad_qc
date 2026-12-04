@@ -115,11 +115,7 @@ dragen_tgp_vds = VariantDatasetResource(
     "gs://gnomad/v5.0/testing/genomes/dragen_tgp_v5.0_test.vds"
 )
 
-_aou_genotypes = {
-    "8": VariantDatasetResource(
-        "gs://fc-aou-datasets-controlled/v8/wgs/short_read/snpindel/vds/hail.vds"
-    )
-}
+_aou_genotypes = {"8": VariantDatasetResource(f"gs://{AOU_WGS_BUCKET}/vds/hail.vds")}
 
 aou_genotypes = VersionedVariantDatasetResource(
     CURRENT_AOU_VERSION,
