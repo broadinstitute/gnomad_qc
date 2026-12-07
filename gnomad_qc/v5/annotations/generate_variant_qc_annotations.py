@@ -1089,6 +1089,19 @@ def create_variant_qc_annotation_ht(
             for group in GROUPS
         }
     )
+    # Pre-fix gnomad_methods generate_sib_stats_expr pooled samples without a kept
+    # sibling pair into one pseudo-pair, inflating n_sib_shared_variants. At AC == 2
+    # sites, ac_sibs == 2 restores the exact labels (verified against fixed code on
+    # chr20).
+    select_dict.update(
+        {
+            f"sibling_singleton_{group}": (
+                select_dict[f"sibling_singleton_{group}"]
+                & hl.or_else(ht[f"ac_sibs_{group}"] == 2, False)
+            )
+            for group in GROUPS
+        }
+    )
     select_dict.update(
         {
             # NOTE: Previous versions used QD < 2, but we decided this was too
