@@ -1092,7 +1092,8 @@ def create_variant_qc_annotation_ht(
     # Pre-fix gnomad_methods generate_sib_stats_expr pooled samples without a kept
     # sibling pair into one pseudo-pair, inflating n_sib_shared_variants. At AC == 2
     # sites, ac_sibs == 2 restores the exact labels (verified against fixed code on
-    # chr20).
+    # chr20), given sibs are high-quality samples. Redundant once sib stats is rerun
+    # with the fix.
     select_dict.update(
         {
             f"sibling_singleton_{group}": (
