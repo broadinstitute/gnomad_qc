@@ -3,7 +3,7 @@ Script to create a VDS of the 8 Genomes-in-a-Bottle (GiaB) truth samples from th
 
 The GiaB gVCFs were sequenced with the same protocol as the AoU v8 data and live in the
 AoU control-samples bucket
-(``gs://gnomad-pd-46315/v8/wgs/short_read/snpindel/aux/qc/control_samples/``).
+(``gs://rw1-gnomad-pd-46315/v8/wgs/short_read/snpindel/aux/qc/control_samples/``).
 They are already reblocked, so they are passed straight into Hail's VDS combiner (no
 reblocking step).
 
