@@ -31,7 +31,7 @@ import argparse
 import logging
 from collections.abc import Callable
 from functools import partial
-from typing import Any, Optional
+from typing import Any
 
 import hail as hl
 from gnomad.resources.grch38.gnomad import GEN_ANC_GROUPS_TO_REMOVE_FOR_GRPMAX
@@ -103,8 +103,6 @@ from gnomad_qc.v5.resources.basics import (
 from gnomad_qc.v5.resources.meta import meta
 from gnomad_qc.v5.resources.release import release_coverage_path
 
-# force=True: the gnomad imports already called basicConfig, so without it this call
-# is a no-op and logger.info is dropped.
 logging.basicConfig(
     format="%(levelname)s (%(name)s %(lineno)s): %(message)s",
     level=logging.INFO,
@@ -112,13 +110,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger("v5_frequency")
 
-# Hail 0.2.137 runs on the Batch workers' Java 21.
+# Hail 0.2.137 runs on the Batch workers' Java 21. #TODO: Update to hail 0.2.140
 DEFAULT_BATCH_IMAGE = (
     "us-central1-docker.pkg.dev/broad-mpg-gnomad/images/v5_freq_batch:0.2.137"
 )
 AGE_HIST_BINS = (30, 80, 10)
-# Dropped from both datasets: AoU's would count only the samples with an entry at the
-# variant, and the all-sample gq_hist_all is built per site by compute_coverage.py.
+# Dropped from both datasets: gq_hist_all is built per site by compute_coverage.py.
 ALL_SAMPLE_QUAL_HISTS = ("gq_hist_all", "dp_hist_all")
 
 
@@ -129,10 +126,7 @@ ALL_SAMPLE_QUAL_HISTS = ("gq_hist_all", "dp_hist_all")
 
 def _release_meta(project: str, environment: str) -> hl.Table:
     """
-    Return sex karyotype and age for one project's release samples, at 10 partitions.
-
-    The v5 meta table has ~330 partitions, so every join or aggregate against it would
-    fan ~330 tiny QoB tasks.
+    Return sex karyotype and age for one project's release samples with reasonable partition count.
 
     :param project: ``"aou"`` or ``"gnomad"``.
     :param environment: Compute environment.
@@ -141,16 +135,6 @@ def _release_meta(project: str, environment: str) -> hl.Table:
     ht = meta(data_type="genomes", environment=environment).ht()
     ht = ht.filter((ht.project_meta.project == project) & ht.release)
     return ht.select("sex_karyotype", age=ht.project_meta.age).naive_coalesce(10)
-
-
-def _age_distribution(ht: hl.Table) -> hl.Struct:
-    """
-    Return the age histogram global for the release-meta table.
-
-    :param ht: Table from :func:`_release_meta`.
-    :return: Age histogram struct.
-    """
-    return ht.aggregate(hl.agg.hist(ht.age, *AGE_HIST_BINS))
 
 
 def _group_membership_ht(data_set: str, test: bool, environment: str) -> hl.Table:
@@ -437,7 +421,7 @@ def _prepare_aou_vds(
     return vmt.select_globals(
         freq_meta=gg.freq_meta_full,
         freq_meta_sample_count=gg.freq_meta_sample_count_full,
-        age_distribution=_age_distribution(release),
+        age_distribution=release.aggregate(hl.agg.hist(release.age, *AGE_HIST_BINS)),
         downsamplings=gg.downsamplings,
     )
 
@@ -521,8 +505,8 @@ def _sparse_split_strata_and_hists(
 
 
 def _region_read_intervals(
-    test_region: Optional[list[str]], read_subintervals: Optional[int]
-) -> Optional[list[hl.utils.Interval]]:
+    test_region: list[str] | None, read_subintervals: int | None
+) -> list[hl.utils.Interval] | None:
     """
     Turn ``--test-region`` strings into read intervals, tiled for parallelism.
 
@@ -540,9 +524,9 @@ def process_aou_dataset(
     environment: str,
     test: bool = False,
     test_vds: bool = False,
-    test_partitions: Optional[int] = None,
-    chrom: Optional[str] = None,
-    read_intervals: Optional[list[hl.utils.Interval]] = None,
+    test_partitions: int | None = None,
+    chrom: str | None = None,
+    read_intervals: list[hl.utils.Interval] | None = None,
 ) -> hl.Table:
     """
     Compute AoU per-stratum AC and homozygote counts and histograms over carriers.
@@ -606,8 +590,8 @@ def process_aou_dataset(
 
 def _prepare_consent_mt(
     test_vds: bool = False,
-    test_partitions: Optional[int] = None,
-    chrom: Optional[str] = None,
+    test_partitions: int | None = None,
+    chrom: str | None = None,
 ) -> hl.MatrixTable:
     """
     Load, split and densify the samples that withdrew consent after v4.
@@ -800,8 +784,8 @@ def process_gnomad_dataset(
     an_environment: str,
     test: bool = False,
     test_vds: bool = False,
-    test_partitions: Optional[int] = None,
-    chrom: Optional[str] = None,
+    test_partitions: int | None = None,
+    chrom: str | None = None,
 ) -> hl.Table:
     """
     Build the gnomAD v5 count and histogram table from the v4 release.
@@ -855,8 +839,9 @@ def process_gnomad_dataset(
     ht = _subtract_consent(v4_ht, consent_ht, consent_an_ht)
     # Recomputed from the v5 meta, which already excludes the withdrawn samples,
     # rather than subtracted from v4's global.
+    release = _release_meta("gnomad", environment)
     ht = ht.annotate_globals(
-        age_distribution=_age_distribution(_release_meta("gnomad", environment))
+        age_distribution=release.aggregate(hl.agg.hist(release.age, *AGE_HIST_BINS))
     )
     return select_final_dataset_fields(ht, dataset="gnomad")
 
@@ -1031,39 +1016,17 @@ def calculate_faf_and_grpmax_annotations(ht: hl.Table) -> hl.Table:
     """
     Add FAF, grpmax and fafmax, overall and for the AoU subset, and inbreeding_coeff.
 
-    ``faf_expr`` and ``grpmax_expr`` select strata by exact key set, so the
-    ``subset`` key is removed from the AoU meta for the call and put back on the
-    returned ``faf_meta``.
-
     :param ht: Merged frequency table.
     :return: Table with ``faf``, ``grpmax``, ``fafmax``, ``inbreeding_coeff`` and
         the ``faf_meta`` global.
     """
-    aou_meta, aou_arrays = filter_arrays_by_meta(
-        ht.freq_meta,
-        {"freq": ht.freq},
-        items_to_filter={"subset": ["aou"]},
-        keep=True,
-        combine_operator="or",
-    )
-    aou_meta = aou_meta.map(
-        lambda d: hl.dict(d.items().filter(lambda x: x[0] != "subset"))
-    )
-    freq_metas = {
-        "gnomad": (ht.freq, ht.index_globals().freq_meta),
-        "aou": (aou_arrays["freq"], aou_meta),
-    }
+    freq_meta = ht.index_globals().freq_meta
+    excluded = GEN_ANC_GROUPS_TO_REMOVE_FOR_GRPMAX["v5"]
     faf_exprs, faf_meta_exprs, grpmax_exprs, fafmax_exprs = [], [], {}, {}
-    for dataset, (freq, freq_meta) in freq_metas.items():
-        faf, faf_meta = faf_expr(
-            freq, freq_meta, ht.locus, GEN_ANC_GROUPS_TO_REMOVE_FOR_GRPMAX["v5"]
-        )
-        grpmax_exprs[dataset] = grpmax_expr(
-            freq, freq_meta, GEN_ANC_GROUPS_TO_REMOVE_FOR_GRPMAX["v5"]
-        )
-        fafmax_exprs[dataset] = gen_anc_faf_max_expr(faf, faf_meta)
-        if dataset == "aou":
-            faf_meta = [{**x, "subset": "aou"} for x in faf_meta]
+    for dataset, subset in (("gnomad", None), ("aou", "aou")):
+        faf, faf_meta = faf_expr(ht.freq, freq_meta, ht.locus, excluded, subset=subset)
+        grpmax_exprs[dataset] = grpmax_expr(ht.freq, freq_meta, excluded, subset=subset)
+        fafmax_exprs[dataset] = gen_anc_faf_max_expr(faf, faf_meta, subset=subset)
         faf_exprs.append(faf)
         faf_meta_exprs.append(faf_meta)
     ht = ht.annotate(
@@ -1085,7 +1048,7 @@ def calculate_faf_and_grpmax_annotations(ht: hl.Table) -> hl.Table:
 
 
 def _load_chunk_layout(
-    an_environment: str, test: bool, n_chunks: Optional[int]
+    an_environment: str, test: bool, n_chunks: int | None
 ) -> tuple[dict[str, Any], str]:
     """
     Load the layout coverage wrote beside the AN table, folded by ``--n-chunks``.
@@ -1160,7 +1123,7 @@ def _relay_flags(args: argparse.Namespace, chunk: bool) -> str:
 def _relay_context(
     args: argparse.Namespace,
 ) -> tuple[
-    tuple[str, str], str, str, Callable[[str, list[RelayJobSpec], str], Optional[int]]
+    tuple[str, str], str, str, Callable[[str, list[RelayJobSpec], str], int | None]
 ]:
     """
     Return the commits, setup command, script and submitter every relay shares.
@@ -1806,7 +1769,9 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         help="Memory class per chunk relay. Default standard.",
     )
     fanout.add_argument(
-        "--chunk-storage", default="25Gi", help="Storage per chunk relay. Default 25Gi."
+        "--chunk-storage",
+        default="10Gi",
+        help="Storage per chunk relay. Default 10Gi; Batch gives 10Gi for a 5Gi request.",
     )
     fanout.add_argument(
         "--merge-group-size",

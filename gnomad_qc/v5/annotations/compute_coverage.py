@@ -1142,9 +1142,11 @@ def _load_project_vds(
         # Variant sites: the usual gnomAD adj cutoffs (GQ >= 20, DP >= 10 with
         # DP approximated as sum(LAD), AB >= 0.2 for het calls). No sex-ploidy
         # adjustment is needed before adj: the AoU v8 VDS already stores XY
-        # chrX/chrY non-PAR calls as haploid (verified 2026-09-10 on
-        # chrX:10.0-10.5Mb: every XY non-PAR call has ploidy 1 and there are no
-        # hets), so get_adj_expr already applies the haploid DP cutoff. Adjusting
+        # chrX/chrY non-PAR calls as haploid (verified 2026-12-07 on 18 windows
+        # across chrX and chrY, both PAR boundaries included: all 155M XY non-PAR
+        # calls are haploid, in every XY release sample), so get_adj_expr already
+        # applies the haploid DP cutoff. A diploid one would get the diploid DP
+        # cutoff here and the haploid one in generate_frequency.py. Adjusting
         # first was measured output-identical and ~12% more expensive on a chrX
         # chunk. The post-densify adjustment in compute_stats_per_ref_site is
         # still required: reference blocks densify as diploid hom-ref.
