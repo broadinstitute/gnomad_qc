@@ -782,6 +782,10 @@ def main(args):
                 test_intervals=args.test_intervals,
                 environment=environment,
             )
+            # So --apply-rf can read the same annotations HT without --test-chrom.
+            ht = ht.annotate_globals(
+                test_chroms=hl.literal(test_chrom, hl.tarray(hl.tstr))
+            )
             ht = ht.checkpoint(rf_training_ht_resource.path, overwrite=overwrite)
 
             logger.info("Adding run to RF run list")
@@ -808,6 +812,17 @@ def main(args):
             logger.info("Applying RF model %s...", model_id)
             rf_ht = rf_training_ht_resource.ht()
             rf_features = hl.eval(rf_ht.features)
+            # Score against the annotations HT the model was trained on. Training HTs
+            # from before this change don't store it, so fall back to --test-chrom.
+            if "test_chroms" in rf_ht.globals:
+                trained_chroms = hl.eval(rf_ht.test_chroms)
+                if test_chrom is not None and test_chrom != trained_chroms:
+                    raise ValueError(
+                        f"--test-chrom {test_chrom} doesn't match the contigs model"
+                        f" {model_id} was trained with ({trained_chroms})."
+                    )
+                test_chrom = trained_chroms
+                logger.info("Using test contigs from the training HT: %s", test_chrom)
 
             logger.info("Loading variant QC annotations...")
             vqc_annotation_ht = load_variant_qc_annotations_ht(
@@ -868,7 +883,12 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         help=(
             "Contig(s) the test variant QC annotations HT was built with (its"
             " --test-chrom in generate_variant_qc_annotations.py). Picks which test"
-            " HT to read. Implies --test."
+            " HT to read. Implies --test. With a single-contig HT, set --test-intervals"
+            " to part of that contig (e.g. chr20:1-20000000); with the default (chr20),"
+            " a chr20 HT has every row held out and nothing to train on. --train-rf"
+            " stores the contigs in the training HT, and --apply-rf reads them from"
+            " there, so they don't need to be passed again (if passed, they must"
+            " match)."
         ),
         type=str,
         nargs="+",
