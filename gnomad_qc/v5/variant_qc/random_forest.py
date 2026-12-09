@@ -258,7 +258,9 @@ def apply_rf_model_sklearn(
                 expr, len(levels)
             )
         x.append(hl.float32(expr))
-    x = hl.array(x)
+    # Store the feature vector once per row. Used directly in the fold below, Hail
+    # would rebuild it at every step of every tree walk.
+    ht = ht.annotate(_rf_x=hl.array(x))
 
     # Rows with a missing or NaN feature are not scored, like in ``ht_to_rf_df``.
     defined = _get_rf_features_defined_expr(ht, features)
@@ -270,7 +272,7 @@ def apply_rf_model_sklearn(
                 forest.left[node] < 0,
                 node,
                 hl.if_else(
-                    x[forest.feature[node]] <= forest.threshold[node],
+                    ht._rf_x[forest.feature[node]] <= forest.threshold[node],
                     forest.left[node],
                     forest.right[node],
                 ),
@@ -301,7 +303,7 @@ def apply_rf_model_sklearn(
         }
     )
 
-    return ht
+    return ht.drop("_rf_x")
 
 
 def save_model_sklearn(
