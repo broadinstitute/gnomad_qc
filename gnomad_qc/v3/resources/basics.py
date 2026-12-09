@@ -82,9 +82,6 @@ def get_gnomad_v3_vds(
     :param filter_samples_ht: Optional Table of samples to filter the VDS to.
     :return: gnomAD v3 dataset with chosen annotations and filters.
     """
-    if isinstance(chrom, str):
-        chrom = [chrom]
-
     if read_intervals and (filter_partitions or n_partitions):
         raise ValueError(
             "`read_intervals` is mutually exclusive with `filter_partitions` and"
@@ -101,6 +98,9 @@ def get_gnomad_v3_vds(
         vds = hl.vds.read_vds(gnomad_v3_genotypes_vds.path, n_partitions=n_partitions)
     else:
         vds = gnomad_v3_genotypes_vds.vds()
+
+    if isinstance(chrom, str):
+        chrom = [chrom]
 
     if autosomes_only and sex_chr_only:
         raise ValueError(

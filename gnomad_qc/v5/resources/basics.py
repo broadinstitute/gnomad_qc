@@ -38,35 +38,6 @@ _SAMPLE_DATA_ENVIRONMENTS = frozenset({"rwb", "batch"})
 _ALL_ENVIRONMENTS = frozenset({"rwb", "batch", "dataproc"})
 
 
-def _file_exists_for_env(path: str, environment: str) -> bool:
-    """Check if a file exists, handling permission errors in batch mode.
-
-    When running with the batch ServiceBackend, ``file_exists`` executes
-    locally on the driver via hailtop's GCS client, which may lack access to
-    Terra workspace buckets that batch workers can reach.  In that case, assume
-    the resource already exists so that downstream ``read_expression`` calls
-    (which run on batch) succeed.
-
-    :param path: GCS path to check.
-    :param environment: Compute environment (``"rwb"``, ``"batch"``, or
-        ``"dataproc"``).
-    :return: True if the file exists (or existence cannot be verified in batch
-        mode), False otherwise.
-    """
-    try:
-        return file_exists(path)
-    except Exception:
-        if environment != "batch":
-            raise
-        logger.warning(
-            "Unable to verify existence of '%s' from the local driver in "
-            "batch mode. Assuming the resource exists; use --overwrite to "
-            "force recomputation.",
-            path,
-        )
-        return True
-
-
 def _validate_environment(
     environment: str,
     allowed: frozenset = _ALL_ENVIRONMENTS,
@@ -232,39 +203,6 @@ def _init_hail(
         init_kwargs.pop("jvm_heap_size", None)
         hl.init(**init_kwargs)
     hl.default_reference("GRCh38")
-
-
-def _init_hail_local_spark(
-    log_name: str,
-    tmp_dir: Optional[str] = None,
-    driver_memory: str = "10g",
-    local_cores: int = 2,
-) -> None:
-    """
-    Initialize Hail in single-node local-Spark mode.
-
-    Intended for use inside a Hail Batch BashJob container so each job runs
-    its Hail Query work locally on its own cores (no recursive QoB).
-
-    :param log_name: Base name for the log file (without path or extension).
-    :param tmp_dir: Optional temporary directory prefix for Hail.
-    :param driver_memory: JVM heap size for the local Spark driver.
-        Default ``"10g"``.
-    :param local_cores: Number of Spark threads. Fewer threads means less
-        concurrent memory pressure. Default ``2``.
-    """
-    init_kwargs = {
-        "log": f"/tmp/{log_name}.log",
-        "default_reference": "GRCh38",
-        "gcs_requester_pays_configuration": "broad-mpg-gnomad",
-        "master": f"local[{local_cores}]",
-        "spark_conf": {
-            "spark.driver.memory": driver_memory,
-        },
-    }
-    if tmp_dir is not None:
-        init_kwargs["tmp_dir"] = tmp_dir
-    hl.init(**init_kwargs)
 
 
 # GCS buckets that our user emails cannot stat (the read-only Batch bucket and the
@@ -474,15 +412,13 @@ def get_aou_vds(
     release_only: bool = False,
     filter_samples: Optional[Union[List[str], hl.Table]] = None,
     test: bool = False,
-    n_partitions_on_read: Optional[int] = None,
     filter_partitions: Optional[List[int]] = None,
-    repartition_after_filter: Optional[int] = None,
+    read_intervals: Optional[List[hl.utils.Interval]] = None,
     chrom: Optional[Union[str, List[str], Set[str]]] = None,
     autosomes_only: bool = False,
     sex_chr_only: bool = False,
     filter_variant_ht: Optional[hl.Table] = None,
     filter_intervals: Optional[List[Union[str, hl.tinterval]]] = None,
-    read_intervals: Optional[List[hl.utils.Interval]] = None,
     split_reference_blocks: bool = True,
     remove_dead_alleles: bool = True,
     annotate_meta: bool = False,
@@ -490,9 +426,9 @@ def get_aou_vds(
     checkpoint_variant_data: bool = False,
     naive_coalesce_partitions: Optional[int] = None,
     add_project_prefix: bool = False,
+    environment: str = "batch",
     log_sample_counts: bool = True,
     sample_collisions: Optional[Set[str]] = None,
-    environment: str = "batch",
 ) -> hl.vds.VariantDataset:
     """
     Load the AOU VDS.
@@ -508,20 +444,13 @@ def get_aou_vds(
         If `filter_samples` contains sample IDs with collisions with gnomAD samples,
         `add_project_prefix` must be set to True to filter properly. Default is None.
     :param test: Whether to load the test VDS instead of the full VDS. The test VDS includes 10 samples selected from the full dataset for testing purposes. Default is False.
-    :param n_partitions_on_read: Optional number of partitions to repartition the VDS
-        into on read. This increases parallelism so individual tasks are small enough
-        to complete before preemption on GCP preemptible VMs. Default is None.
     :param filter_partitions: Optional argument to filter the VDS to a list of specific partitions.
-    :param repartition_after_filter: Optional number of partitions to repartition the
-        filtered VDS into after applying ``filter_partitions``. Useful for testing
-        when original partitions are too large for parallelism. Requires
-        ``filter_partitions`` to be set. Default is None.
+    :param read_intervals: Optional list of locus intervals passed to ``hl.vds.read_vds`` at read time; one VDS partition per interval, no shuffle. Unlike ``filter_intervals``, reference blocks are kept by start locus, so a block that starts before an interval and extends into it is dropped: widen each contig's leading interval by ``ref_block_max_length - 1`` (see ``_expand_leading_edges`` in compute_coverage.py). Mutually exclusive with ``filter_partitions``.
     :param chrom: Optional argument to filter the VDS to a specific chromosome(s).
     :param autosomes_only: Whether to include only autosomes. Default is False.
     :param sex_chr_only: Whether to include only sex chromosomes. Default is False.
     :param filter_variant_ht: Optional argument to filter the VDS to a specific set of variants. Only supported when splitting the VDS.
-    :param filter_intervals: Optional argument to filter the VDS to specific intervals (applied AFTER the read; does not prune the read).
-    :param read_intervals: Optional list of locus intervals to prune the VDS to at READ time (``hl.vds.read_vds(intervals=...)``), so only overlapping partitions are scanned. Prefer this over `filter_intervals` for a small locus scope -- a post-read filter otherwise leaves the read fanned across thousands of (empty) partitions. Unlike `filter_intervals`, reference blocks are kept by start locus, so a block that starts before an interval and extends into it is dropped: widen each contig's leading interval by ``ref_block_max_length - 1`` (see ``_expand_leading_edges`` in compute_coverage.py). Mutually exclusive with `filter_partitions`. Default is None.
+    :param filter_intervals: Optional argument to filter the VDS to specific intervals.
     :param split_reference_blocks: Whether to split the reference data at the edges of the intervals defined by `filter_intervals`. Default is True.
     :param remove_dead_alleles: Whether to remove dead alleles when removing samples. Default is True.
     :param annotate_meta: Whether to annotate the VDS with the sample QC metadata. Default is False.
@@ -529,12 +458,13 @@ def get_aou_vds(
     :param checkpoint_variant_data: Whether to checkpoint the variant data MT after splitting and filtering. Default is False.
     :param naive_coalesce_partitions: Optional number of partitions to coalesce the VDS to. Default is None.
     :param add_project_prefix: Whether to prefix sample IDs (e.g., ``'aou_'``) for samples that exist in multiple projects to avoid ID collisions. Default is False.
-    :param log_sample_counts: Whether to log sample counts before/after filtering out samples to exclude. When False, skips the ``count_cols`` calls used for logging (each is a full column-table aggregation). Default is True.
+    :param environment: Environment to use. Default is "batch". Must be one of "rwb" or "batch".
+    :param log_sample_counts: Whether to log sample counts before/after filtering out samples to exclude.
+        When False, skips the ``count_cols`` calls used for logging. Default is True.
     :param sample_collisions: Optional pre-collected set of sample IDs that collide with
         gnomAD samples. When None, the set is collected from the sample-collisions
         Table here (a full scan of it), so callers that run this per chunk should
         collect once and pass it in. Default is None.
-    :param environment: Environment to use. Default is "batch". Must be one of "rwb" or "batch".
     :return: AoU v8 VDS.
     """
     _validate_environment(environment, _SAMPLE_DATA_ENVIRONMENTS)
@@ -543,36 +473,17 @@ def get_aou_vds(
             "`filter_partitions` and `read_intervals` are mutually exclusive."
         )
     aou_v8_resource = aou_test_dataset if test else aou_genotypes
-
-    if isinstance(chrom, str):
-        chrom = [chrom]
-
-    if n_partitions_on_read and (
-        chrom or autosomes_only or sex_chr_only or filter_intervals
-    ):
-        logger.warning(
-            "n_partitions_on_read is set with chromosome or interval filtering. "
-            "Partition boundaries will be computed over the entire genome before "
-            "filtering, which may result in many empty partitions."
-        )
-
-    # ``read_intervals`` prunes the read to the given locus intervals at READ time
-    # (``hl.vds.read_vds(intervals=...)``), so only the overlapping partitions are
-    # scanned. This is much cheaper than the post-read ``filter_intervals`` below for a
-    # small region: a post-read interval filter does not reliably push partition pruning
-    # back through the earlier transforms, so the read otherwise fans across thousands of
-    # (empty) partitions -- each a tiny QoB task whose startup overhead dominates cost.
     # NOTE: explicit None check -- an empty interval list must restrict the read
     # to zero rows, not silently fall back to an unrestricted full-VDS read. The
     # zero-row read is intentional, not an error: the info HT pipeline
-    # passes read_intervals=[] when a chunk/scout stratum derives no target
-    # intervals, so it can still write an empty provenance-stamped stratum.
-    read_args = {}
-    if n_partitions_on_read:
-        read_args["n_partitions"] = n_partitions_on_read
-    if read_intervals is not None:
-        read_args["intervals"] = read_intervals
-    vds = aou_v8_resource.vds(read_args=read_args or None)
+    # passes read_intervals=[] when a
+    # chunk/scout stratum derives no target intervals, so it can still write an
+    # empty provenance-stamped stratum.
+    read_args = {"intervals": read_intervals} if read_intervals is not None else None
+    vds = aou_v8_resource.vds(read_args=read_args)
+
+    if isinstance(chrom, str):
+        chrom = [chrom]
 
     if autosomes_only and sex_chr_only:
         raise ValueError(
@@ -588,31 +499,12 @@ def get_aou_vds(
         logger.info("Filtering to chromosome(s) %s...", chrom)
         vds = hl.vds.filter_chromosomes(vds, keep=chrom)
 
-    # --- Row filtering first, before any sample operations. ---
-    # Narrowing rows early means downstream sample filtering (especially
-    # filter_samples with remove_dead_alleles) operates on less data.
-
     # Apply partition filtering.
     if filter_partitions and len(filter_partitions) > 0:
         logger.info("Filtering to %s partitions...", len(filter_partitions))
         vds = hl.vds.VariantDataset(
             vds.reference_data._filter_partitions(filter_partitions),
             vds.variant_data._filter_partitions(filter_partitions),
-        )
-
-    # Repartition filtered VDS into smaller partitions for parallelism.
-    if repartition_after_filter:
-        if not filter_partitions:
-            raise ValueError(
-                "'repartition_after_filter' requires 'filter_partitions' to be set."
-            )
-        logger.info(
-            "Repartitioning filtered VDS into %s partitions...",
-            repartition_after_filter,
-        )
-        vds = hl.vds.VariantDataset(
-            vds.reference_data.repartition(repartition_after_filter),
-            vds.variant_data.repartition(repartition_after_filter),
         )
 
     # Remove the chr4 site with excessive numbers of alleles (n=22233) to
@@ -635,14 +527,6 @@ def get_aou_vds(
         vds = hl.vds.filter_intervals(
             vds, filter_intervals, split_reference_blocks=split_reference_blocks
         )
-
-    if naive_coalesce_partitions:
-        vds = hl.vds.VariantDataset(
-            vds.reference_data.naive_coalesce(naive_coalesce_partitions),
-            vds.variant_data.naive_coalesce(naive_coalesce_partitions),
-        )
-
-    # --- Sample filtering, now on the row-narrowed VDS. ---
 
     # Count initial number of samples.
     if log_sample_counts:
@@ -670,6 +554,12 @@ def get_aou_vds(
     if log_sample_counts:
         n_samples_after = vds.variant_data.count_cols()
         logger.info("Removed %d samples from VDS.", n_samples_before - n_samples_after)
+
+    if naive_coalesce_partitions:
+        vds = hl.vds.VariantDataset(
+            vds.reference_data.naive_coalesce(naive_coalesce_partitions),
+            vds.variant_data.naive_coalesce(naive_coalesce_partitions),
+        )
 
     vmt = vds.variant_data
     rmt = vds.reference_data
@@ -1019,10 +909,9 @@ def get_samples_to_exclude(
     fm_resource = get_failing_metrics_samples(environment=environment)
     ste_resource = get_samples_to_exclude_resource(environment=environment)
 
-    if overwrite or not _file_exists_for_env(ste_resource.path, environment):
+    if overwrite or (environment != "batch" and not file_exists(ste_resource.path)):
 
-        if overwrite or not _file_exists_for_env(lq_resource.path, environment):
-            # Load samples flagged in AoU Known Issues #1.
+        if overwrite or not file_exists(lq_resource.path):
             logger.info("Removing 3 known low-quality samples (Known Issues #1)...")
             low_quality_ht = hl.import_table(AOU_LOW_QUALITY_PATH).key_by("research_id")
             low_quality_sample_ids = low_quality_ht.aggregate(
@@ -1031,8 +920,7 @@ def get_samples_to_exclude(
             hl.experimental.write_expression(
                 hl.set(low_quality_sample_ids), lq_resource.path
             )
-        if overwrite or not _file_exists_for_env(fm_resource.path, environment):
-            # Load and count samples failing genomic metrics filters.
+        if overwrite or not file_exists(fm_resource.path):
             failing_genomic_metrics_samples = get_aou_failing_genomic_metrics_samples()
             logger.info(
                 "Removing %d samples failing genomic QC (low coverage or ambiguous sex)...",

@@ -92,7 +92,6 @@ from gnomad_qc.v5.resources.annotations import (
 )
 from gnomad_qc.v5.resources.basics import (
     _BATCH_RESOURCE_PARAMS,
-    _file_exists_for_env,
     _get_batch_resource_kwargs,
     _init_hail,
     get_aou_vds,
@@ -156,11 +155,9 @@ def _group_membership_ht(data_set: str, test: bool, environment: str) -> hl.Tabl
         group_membership(test=test, data_set=data_set, environment=environment).path,
         "cells",
     )
-    if not _file_exists_for_env(path, environment):
-        raise FileNotFoundError(
-            f"{data_set} group-membership HT not found at {path}; run"
-            " compute_coverage.py --write-group-membership-ht first."
-        )
+    check_resource_existence(
+        input_step_resources={"compute_coverage.py --write-group-membership-ht": [path]}
+    )
     ht = hl.read_table(path)
     if data_set == "gnomad":
         freq_meta, arrays = filter_arrays_by_meta(
@@ -538,8 +535,7 @@ def process_aou_dataset(
     :param environment: Compute environment.
     :param test: Use test paths.
     :param test_vds: Read the test VDS.
-    :param test_partitions: Keep only this many leading VDS partitions. Ignored when
-        ``read_intervals`` is given.
+    :param test_partitions: Keep only this many leading VDS partitions.
     :param chrom: Single contig to scope the reads to.
     :param read_intervals: Read-time intervals (a region or a layout chunk).
     :return: Table with ``freq`` and ``histograms``.
@@ -549,11 +545,7 @@ def process_aou_dataset(
         annotate_meta=False,
         release_only=True,
         test=test_vds,
-        filter_partitions=(
-            list(range(test_partitions))
-            if (test_partitions and not read_intervals)
-            else None
-        ),
+        filter_partitions=list(range(test_partitions)) if test_partitions else None,
         chrom=chrom,
         read_intervals=read_intervals,
         log_sample_counts=False,
@@ -931,9 +923,9 @@ def merge_gnomad_and_aou_frequencies(
     )
     merged_meta = [dict(m) for m in merged_meta]
     global_idx = [i for i, d in enumerate(merged_meta) if "downsampling" not in d]
-    aou_meta_list = hl.eval(aou_freq_ht.freq_meta)
+    aou_metas = [dict(m) for m in hl.eval(aou_freq_ht.freq_meta)]
     freq_meta = [merged_meta[i] for i in global_idx] + [
-        {**d, "subset": "aou"} for d in aou_meta_list
+        {**d, "subset": "aou"} for d in aou_metas
     ]
     sample_counts = hl.eval(
         hl.array([counts[i] for i in global_idx]).extend(g.aou_freq_meta_sample_count)
@@ -951,14 +943,13 @@ def merge_gnomad_and_aou_frequencies(
         )
 
     # A dataset with no row at a variant has no carriers there.
-    no_aou_row = hl.range(len(aou_meta_list)).map(
+    no_aou_row = hl.range(len(aou_metas)).map(
         lambda _: hl.struct(AC=0, homozygote_count=0)
     )
     ac_hom = hl.array([merged_freq[i] for i in global_idx]).extend(
         hl.or_else(ht.aou_freq, no_aou_row)
     )
     an = an_ht[ht.locus].AN
-    aou_metas = [dict(m) for m in aou_meta_list]
     gnomad_metas = [dict(m) for m in hl.eval(gnomad_freq_ht.freq_meta)]
 
     def _joint_an(j):
@@ -1338,20 +1329,17 @@ def main(args):
         )
         return
 
-    aou_suffix = combine_suffix(args.aou_freq_ht_suffix, args.chrom)
-    aou_out_suffix = combine_suffix(aou_suffix, args.freq_output_suffix)
+    aou_out_suffix = combine_suffix(
+        args.aou_freq_ht_suffix, args.chrom, args.freq_output_suffix
+    )
     gnomad_out_suffix = combine_suffix(args.chrom, args.freq_output_suffix)
-    freq_kwargs = {
-        "test": args.test,
-        "data_type": "genomes",
-        "environment": args.environment,
-    }
+    freq_kwargs = {"test": args.test, "environment": args.environment}
+    aou_freq = get_ac_homalt_and_hists(
+        data_set="aou", suffix=aou_out_suffix, **freq_kwargs
+    )
 
     # Orchestrators submit relays and never start Hail here.
     if args.use_batch_fanout or args.merge_freq_chunks:
-        aou_freq = get_ac_homalt_and_hists(
-            data_set="aou", suffix=aou_out_suffix, **freq_kwargs
-        )
         if args.use_batch_fanout:
             # Not gated on the final HT: the fan-out never writes it, and a rerun
             # after a merge must stay possible.
@@ -1439,9 +1427,6 @@ def main(args):
                 )
 
         if args.process_aou:
-            aou_freq = get_ac_homalt_and_hists(
-                data_set="aou", suffix=aou_out_suffix, **freq_kwargs
-            )
             check_resource_existence(
                 output_step_resources={"process-aou": [aou_freq]},
                 overwrite=args.overwrite,
