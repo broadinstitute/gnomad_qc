@@ -126,7 +126,7 @@ truth_samples_gvcf_paths = f"{_variant_qc_root(version='5.0', environment='batch
 Path to a single-column TSV listing the GCS path to each truth-sample gVCF (one per line).
 
 The truth samples are 8 Genomes-in-a-Bottle (GiaB) samples sequenced with the same protocol as the AoU v8 data.
-Their gVCFs are stored here: gs://gnomad-pd-46315/v8/wgs/short_read/snpindel/aux/qc/control_samples/
+Their gVCFs are stored here: gs://rw1-gnomad-pd-46315/v8/wgs/short_read/snpindel/aux/qc/control_samples/
 
 The sample IDs are intentionally not stored in this repo. The combiner therefore reads the gVCF paths from this
 manifest by known object paths rather than globbing the bucket.

@@ -28,9 +28,11 @@ BATCH_TMP_BUCKET = f"{BATCH_BUCKET}/batch-tmp"
 # vep_context and the fan-out outputs are all us-central1) to avoid
 # inter-region GCS egress.
 BATCH_REGIONS = ["us-central1"]
-# The AoU v8 data was moved here from gs://fc-aou-datasets-controlled/v8, with the
-# same layout below v8/. Paths updated 2026-12-02; the old bucket is no longer used.
-AOU_BUCKET = "gnomad-pd-46315/v8"
+# AoU v8 data, with the same layout below v8/ in every bucket it has lived in.
+# Previous locations and the dates these paths pointed at them:
+#   gs://fc-aou-datasets-controlled/v8: until 2026-12-02.
+#   gs://gnomad-pd-46315/v8: 2026-12-02 to 2026-12-08.
+AOU_BUCKET = "rw1-gnomad-pd-46315/v8"
 AOU_WGS_BUCKET = f"{AOU_BUCKET}/wgs/short_read/snpindel"
 AOU_WGS_AUX_BUCKET = f"{AOU_WGS_BUCKET}/aux"
 AOU_LOW_QUALITY_PATH = f"gs://{AOU_BUCKET}/known_issues/wgs_v8_known_issue_1.txt"
