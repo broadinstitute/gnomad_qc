@@ -36,6 +36,7 @@ from gnomad_qc.v5.resources.annotations import (
     get_info_ht,
     get_sib_stats,
     get_trio_stats,
+    get_true_positive_type,
     get_true_positive_vcf_path,
     get_variant_qc_annotations,
     get_vcf_ht_checkpoint_path,
@@ -64,6 +65,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("generate_variant_qc_annotations")
 logger.setLevel(logging.INFO)
+
+SIBLING_SHARED_RARE_AC = (3, 9)
+"""Inclusive AC range for rare variants whose carriers are all het and share with a sibling."""
 
 
 @functools.lru_cache(maxsize=None)
@@ -944,6 +948,27 @@ def validate_trio_stats(
     logger.info("Trio stats validation PASSED.")
 
 
+def filter_to_consistent_sibling_pairs(sib_ht: hl.Table) -> hl.Table:
+    """
+    Keep sibling pairs whose two samples have the same other siblings.
+
+    Full siblings share both parents, so in a real family every sibling is paired
+    with every other. A pair A-B is dropped if A has a sibling B lacks, or B has one
+    A lacks, since that pattern points to unreliable sibling calls.
+
+    :param sib_ht: Table of sibling pairs with sample IDs in ``i.s`` and ``j.s``.
+    :return: `sib_ht` filtered to pairs whose samples have the same other siblings.
+    """
+    pairs = sib_ht.key_by()
+    edges = pairs.select(s=pairs.i.s, sib=pairs.j.s).union(
+        pairs.select(s=pairs.j.s, sib=pairs.i.s)
+    )
+    sib_sets = edges.group_by("s").aggregate(sibs=hl.agg.collect_as_set(edges.sib))
+    i_sibs = sib_sets[sib_ht.i.s].sibs.remove(sib_ht.j.s)
+    j_sibs = sib_sets[sib_ht.j.s].sibs.remove(sib_ht.i.s)
+    return sib_ht.filter(i_sibs == j_sibs)
+
+
 def run_generate_sib_stats(
     vds: hl.vds.VariantDataset,
     relatedness_ht: hl.Table,
@@ -952,24 +977,37 @@ def run_generate_sib_stats(
     """
     Generate sibling stats from the AoU VDS and relatedness info.
 
-    Only sibling singletons are used downstream, so before any per-entry work this
+    Only sibling singletons (AC == 2) and rare sibling-shared variants (AC within
+    ``SIBLING_SHARED_RARE_AC``) are used downstream, so before any per-entry work this
     function:
 
-        - Filters the VDS to the sibling samples in `relatedness_ht` and to
+        - Drops sibling pairs whose samples don't have the same other siblings
+          (see `filter_to_consistent_sibling_pairs`).
+        - Filters the VDS to the samples in the kept sibling pairs and to
           autosomes, keeping only the entries the split and adj need.
         - Restricts to info HT sites with two nonsplit alleles and
-          AC_high_quality_raw == 2 or AC_high_quality == 2: a locus prefilter
-          before `sparse_split_multi`, then an exact-key semi-join after it.
+          AC_high_quality_raw or AC_high_quality from 2 to the maximum of
+          ``SIBLING_SHARED_RARE_AC``: a locus prefilter before `sparse_split_multi`,
+          then an exact-key semi-join after it.
 
     :param vds: AoU VariantDataset. Load with `remove_dead_alleles=False`: the
         dead-allele recode is a full-width per-row LA aggregation that sibling stats
-        don't need (bi-allelic doubletons only).
+        don't need (bi-allelic rare sites only).
     :param relatedness_ht: Table containing relatedness info.
-    :param info_ht_path: Path to the info HT (with AC_info), used to restrict to AC == 2
+    :param info_ht_path: Path to the info HT (with AC_info), used to restrict to rare
         loci.
     :return: Table containing sibling stats.
     """
     sib_ht = relatedness_ht.filter(relatedness_ht.relationship == SIBLINGS)
+    n_pairs = sib_ht.count()
+    sib_ht = filter_to_consistent_sibling_pairs(sib_ht).checkpoint(
+        hl.utils.new_temp_file("consistent_sib_pairs", "ht")
+    )
+    logger.info(
+        "Kept %d of %d sibling pairs whose samples have the same other siblings.",
+        sib_ht.count(),
+        n_pairs,
+    )
     sib_samples_ht = (
         sib_ht.key_by(s=sib_ht.i.s)
         .select()
@@ -986,8 +1024,15 @@ def run_generate_sib_stats(
     mt = mt.select_entries("LA", "LGT", "LAD", "GQ")
     info_ht = hl.read_table(info_ht_path)
     ac_info = info_ht.AC_info
-    ac2 = info_ht.filter(
-        ((ac_info.AC_high_quality_raw == 2) | (ac_info.AC_high_quality == 2))
+    max_ac = SIBLING_SHARED_RARE_AC[1]
+    rare_ht = info_ht.filter(
+        (
+            (
+                (ac_info.AC_high_quality_raw >= 2)
+                & (ac_info.AC_high_quality_raw <= max_ac)
+            )
+            | ((ac_info.AC_high_quality >= 2) & (ac_info.AC_high_quality <= max_ac))
+        )
         & (hl.len(info_ht.allele_info.nonsplit_alleles) == 2)
     ).select()
     # Locus-keyed prefilter before the split, instead of a native len(alleles) == 2
@@ -995,15 +1040,17 @@ def run_generate_sib_stats(
     # by hard-filtered samples is still multi-allelic here but bi-allelic in main and
     # the info HT (692 such doubleton rows on chr20). Semi-join below drops the
     # dead allele.
-    ac2_loci = ac2.key_by("locus").select().distinct()
-    mt = mt.filter_rows(hl.is_defined(ac2_loci[mt.locus]))
+    rare_loci = rare_ht.key_by("locus").select().distinct()
+    mt = mt.filter_rows(hl.is_defined(rare_loci[mt.locus]))
     mt = hl.experimental.sparse_split_multi(mt)
-    mt = mt.semi_join_rows(ac2)
+    mt = mt.semi_join_rows(rare_ht)
     # Add adj before generate_sib_stats so it skips its own (DP-requiring) annotate_adj.
     mt = annotate_adj_no_dp(mt)
     # bi_allelic_only=False: its ~was_split filter would re-drop the natively
     # multi-allelic rows the info HT prefilter above deliberately kept.
-    return generate_sib_stats(mt, relatedness_ht, bi_allelic_only=False)
+    return generate_sib_stats(
+        mt, sib_ht, bi_allelic_only=False, count_sharing_carriers=True
+    )
 
 
 def create_variant_qc_annotation_ht(
@@ -1032,6 +1079,8 @@ def create_variant_qc_annotation_ht(
         Training sites (bool):
             - transmitted_singleton
             - sibling_singleton
+            - sibling_shared_rare - AC within ``SIBLING_SHARED_RARE_AC``, and every
+              carrier is het and shares the variant with a sibling
             - fail_hard_filters - (ht.AS_QD < 0.5) | (ht.AS_FS > 60) | (ht.AS_MQ < 30)
 
     :param info_ht: Info Table with split multi-allelics.
@@ -1089,6 +1138,17 @@ def create_variant_qc_annotation_ht(
             for group in GROUPS
         }
     )
+    min_ac, max_ac = SIBLING_SHARED_RARE_AC
+    for group in GROUPS:
+        ac = ht[f"AC_high_quality{'' if group == 'adj' else '_raw'}"]
+        # Samples who carry the variant and have a sibling who also carries it. This
+        # equals AC only when every carrier is het and shares it with a sibling.
+        select_dict[f"sibling_shared_rare_{group}"] = hl.or_else(
+            (ac >= min_ac)
+            & (ac <= max_ac)
+            & (ht[f"n_sib_sharing_carriers_{group}"] == ac),
+            False,
+        )
     select_dict.update(
         {
             # NOTE: Previous versions used QD < 2, but we decided this was too
@@ -1118,7 +1178,12 @@ def create_variant_qc_annotation_ht(
     ht.describe()
 
     summary = ht.group_by(
-        *TRUTH_DATA, *[f"{tp}_{group}" for tp in tp_map for group in GROUPS]
+        *TRUTH_DATA,
+        *[
+            f"{tp}_{group}"
+            for tp in [*tp_map, "sibling_shared_rare"]
+            for group in GROUPS
+        ],
     ).aggregate(n=hl.agg.count())
     logger.info("Summary of truth data annotations:")
     summary.show(-1)
@@ -1130,6 +1195,7 @@ def get_tp_ht_for_vcf_export(
     ht: hl.Table,
     transmitted_singletons: bool = False,
     sibling_singletons: bool = False,
+    sibling_shared_rare: bool = False,
 ) -> Dict[str, hl.Table]:
     """
     Get Tables with raw and adj true positive variants to export as a VCF for use in VQSR.
@@ -1139,12 +1205,14 @@ def get_tp_ht_for_vcf_export(
         true positive variants.
     :param sibling_singletons: Whether to include sibling singletons in the true
         positive variants.
+    :param sibling_shared_rare: Whether to include rare sibling-shared variants in the
+        true positive variants.
     :return: Dictionary of 'raw' and 'adj' true positive variant sites Tables.
     """
-    if not transmitted_singletons and not sibling_singletons:
+    if not (transmitted_singletons or sibling_singletons or sibling_shared_rare):
         raise ValueError(
-            "At least one of transmitted_singletons or sibling_singletons must be set "
-            "to True"
+            "At least one of transmitted_singletons, sibling_singletons or "
+            "sibling_shared_rare must be set to True"
         )
     tp_hts = {}
     for group in GROUPS:
@@ -1153,6 +1221,8 @@ def get_tp_ht_for_vcf_export(
             filter_expr = ht[f"transmitted_singleton_{group}"]
         if sibling_singletons:
             filter_expr = filter_expr | ht[f"sibling_singleton_{group}"]
+        if sibling_shared_rare:
+            filter_expr = filter_expr | ht[f"sibling_shared_rare_{group}"]
 
         filtered_ht = ht.filter(filter_expr).select().select_globals()
         filtered_ht = filtered_ht.checkpoint(
@@ -1963,11 +2033,13 @@ def _validate_args(args) -> None:
             )
 
     if args.export_true_positive_vcfs and not (
-        args.transmitted_singletons or args.sibling_singletons
+        args.transmitted_singletons
+        or args.sibling_singletons
+        or args.sibling_shared_rare
     ):
         raise ValueError(
             "--export-true-positive-vcfs requires at least one of"
-            " --transmitted-singletons or --sibling-singletons"
+            " --transmitted-singletons, --sibling-singletons or --sibling-shared-rare"
         )
 
     if args.union_ac_info_hts and args.generate_ac_info_ht:
@@ -2563,12 +2635,11 @@ def main(args):
         if args.export_true_positive_vcfs:
             logger.info("Exporting true positive VCFs...")
 
-            tp_parts = []
-            if args.transmitted_singletons:
-                tp_parts.append("transmitted_singleton")
-            if args.sibling_singletons:
-                tp_parts.append("sibling_singleton")
-            tp_type = ".".join(tp_parts)
+            tp_type = get_true_positive_type(
+                args.transmitted_singletons,
+                args.sibling_singletons,
+                args.sibling_shared_rare,
+            )
 
             vcf_path_kwargs = dict(
                 test=test, environment=environment, true_positive_type=tp_type
@@ -2592,6 +2663,7 @@ def main(args):
                 hl.read_table(variant_qc_annotation_ht_path),
                 transmitted_singletons=args.transmitted_singletons,
                 sibling_singletons=args.sibling_singletons,
+                sibling_shared_rare=args.sibling_shared_rare,
             )
             hl.export_vcf(tp_hts["raw"], raw_tp_vcf_path, tabix=True)
             hl.export_vcf(tp_hts["adj"], adj_tp_vcf_path, tabix=True)
@@ -3103,8 +3175,8 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
     tp_vcf_args.add_argument(
         "--export-true-positive-vcfs",
         help=(
-            "Exports true positive variants (--transmitted-singletons and/or"
-            " --sibling-singletons) to VCF files."
+            "Exports true positive variants (any of --transmitted-singletons,"
+            " --sibling-singletons and --sibling-shared-rare) to VCF files."
         ),
         action="store_true",
     )
@@ -3120,6 +3192,15 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         "--sibling-singletons",
         help=(
             "Include sibling singletons in the exports of true positive variants to VCF"
+            " files."
+        ),
+        action="store_true",
+    )
+    tp_vcf_args.add_argument(
+        "--sibling-shared-rare",
+        help=(
+            "Include rare sibling-shared variants (AC 3-9, every carrier het and"
+            " sharing with a sibling) in the exports of true positive variants to VCF"
             " files."
         ),
         action="store_true",

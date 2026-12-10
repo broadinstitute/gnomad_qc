@@ -20,7 +20,11 @@ from gnomad.utils.reference_genome import get_primary_contigs
 from gnomad.utils.vcf import adjust_vcf_incompatible_types
 from hailtop.batch.job import Job
 
-from gnomad_qc.v5.resources.annotations import get_true_positive_vcf_path, info_vcf_path
+from gnomad_qc.v5.resources.annotations import (
+    get_true_positive_type,
+    get_true_positive_vcf_path,
+    info_vcf_path,
+)
 from gnomad_qc.v5.resources.basics import (
     _check_resource_existence,
     _get_batch_resource_kwargs,
@@ -573,6 +577,7 @@ def merge_iforest_result(
     array_elements_required: bool,
     transmitted_singletons: bool,
     sibling_singletons: bool,
+    sibling_shared_rare: bool,
     adj: bool,
 ) -> hl.Table:
     """
@@ -593,6 +598,8 @@ def merge_iforest_result(
     :param array_elements_required: Value passed to hl.import_vcf.
     :param transmitted_singletons: Whether transmitted singletons were a training set.
     :param sibling_singletons: Whether sibling singletons were a training set.
+    :param sibling_shared_rare: Whether rare sibling-shared variants were a training
+        set.
     :param adj: Whether the singletons VCF used adj genotypes.
     :return: Merged variant QC result HT.
     """
@@ -631,6 +638,7 @@ def merge_iforest_result(
         filtering_model_specific_info=hl.struct(
             transmitted_singletons=transmitted_singletons,
             sibling_singletons=sibling_singletons,
+            sibling_shared_rare=sibling_shared_rare,
             adj=adj,
         ),
     )
@@ -758,13 +766,9 @@ def main(args):
     contigs = args.test_chrom if test_mode else get_primary_contigs()
     calling_intervals_args = " ".join(f"-L {c}" for c in contigs)
 
-    true_positive_type = None
-    if args.transmitted_singletons and args.sibling_singletons:
-        true_positive_type = "transmitted_singleton.sibling_singleton"
-    elif args.transmitted_singletons:
-        true_positive_type = "transmitted_singleton"
-    elif args.sibling_singletons:
-        true_positive_type = "sibling_singleton"
+    true_positive_type = get_true_positive_type(
+        args.transmitted_singletons, args.sibling_singletons, args.sibling_shared_rare
+    )
     # --test-on-v4 swaps inputs to v4 resources to validate the Batch pipeline while v5
     # data is unavailable; outputs still route via --environment.
     if args.test_on_v4:
@@ -909,6 +913,7 @@ def main(args):
             array_elements_required=args.array_elements_required,
             transmitted_singletons=args.transmitted_singletons,
             sibling_singletons=args.sibling_singletons,
+            sibling_shared_rare=args.sibling_shared_rare,
             adj=args.adj,
         )
         # Write first, then reconcile the materialized HT so the merge is computed once.
@@ -1065,6 +1070,14 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
     tp_args.add_argument(
         "--sibling-singletons",
         help="Include sibling singletons as a training/calibration set.",
+        action="store_true",
+    )
+    tp_args.add_argument(
+        "--sibling-shared-rare",
+        help=(
+            "Include rare sibling-shared variants (AC 3-9, every carrier het and"
+            " sharing with a sibling) as a training/calibration set."
+        ),
         action="store_true",
     )
     tp_args.add_argument(
