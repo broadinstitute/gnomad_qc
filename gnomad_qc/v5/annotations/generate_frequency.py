@@ -62,6 +62,7 @@ from gnomad_qc.v5.annotations.annotation_utils import annotate_adj_no_dp
 from gnomad_qc.v5.annotations.batch_fanout import (
     RelayJobSpec,
     apply_path_suffix,
+    check_resume_commits,
     chunk_intervals_hash,
     chunk_intervals_path,
     chunk_path,
@@ -117,6 +118,8 @@ DEFAULT_BATCH_IMAGE = (
 AGE_HIST_BINS = (30, 80, 10)
 # Dropped from both datasets: gq_hist_all is built per site by compute_coverage.py.
 ALL_SAMPLE_QUAL_HISTS = ("gq_hist_all", "dp_hist_all")
+# Global compute_coverage.py writes on the group-membership HT and its AN tables.
+GM_FINGERPRINT = "group_membership_fingerprint"
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +178,35 @@ def _group_membership_ht(data_set: str, test: bool, environment: str) -> hl.Tabl
             freq_meta_sample_count=arrays["freq_meta_sample_count"],
         )
     return ht
+
+
+def _check_same_group_membership(freq_ht: hl.Table, an_ht: hl.Table, name: str) -> None:
+    """
+    Raise if the counts and the AN were built with different group-membership HTs.
+
+    ``compute_coverage.py`` stamps a digest of the samples in each group on the
+    group-membership HT and on its AN tables. Tables written before it did are not
+    compared.
+
+    :param freq_ht: Table carrying the fingerprint of the HT the counts used.
+    :param an_ht: AN table ``compute_coverage.py`` wrote.
+    :param name: Dataset name for the messages.
+    :return: None.
+    """
+    if GM_FINGERPRINT not in freq_ht.globals or GM_FINGERPRINT not in an_ht.globals:
+        logger.warning(
+            "%s tables carry no group-membership fingerprint, so only the sample"
+            " counts are compared.",
+            name,
+        )
+        return
+    used = hl.eval(freq_ht.globals[GM_FINGERPRINT])
+    an = hl.eval(an_ht.globals[GM_FINGERPRINT])
+    if used != an:
+        raise ValueError(
+            f"The {name} counts and AN were built with different group-membership"
+            f" HTs ({used[:12]} and {an[:12]}), so they cover different samples."
+        )
 
 
 def _carrier_hists(c: hl.expr.StructExpression) -> hl.expr.StructExpression:
@@ -421,6 +453,7 @@ def _prepare_aou_vds(
         freq_meta_sample_count=gg.freq_meta_sample_count_full,
         age_distribution=release.aggregate(hl.agg.hist(release.age, *AGE_HIST_BINS)),
         downsamplings=gg.downsamplings,
+        **({GM_FINGERPRINT: gg[GM_FINGERPRINT]} if GM_FINGERPRINT in gg else {}),
     )
 
 
@@ -592,24 +625,33 @@ def _prepare_consent_mt(
     Dense so their AN is counted over the same genotypes as their AC, hom-ref
     included, as v4's was.
 
+    A variant none of them has an entry for is dropped, and ``_subtract_consent``
+    takes their AN there from the all-sites AN. On chrX and chrY non-PAR every
+    variant is kept and counted here instead: the all-sites AN counts an XY hom-ref
+    call at a lower depth cutoff than v4's per-variant AN did.
+
     :param test_vds: Read the test VDS.
-    :param test_partitions: Keep only this many leading partitions. Ignored when
-        ``chrom`` is given.
+    :param test_partitions: Keep only this many leading partitions, of ``chrom``
+        when it is given.
     :param chrom: Single contig to scope the load to.
     :return: Split dense MT of the withdrawn samples.
     """
     vds = get_gnomad_v5_genomes_vds(
-        release_only=True,
         test=test_vds,
-        consent_drop_only=True,
         annotate_meta=True,
         filter_partitions=(
-            list(range(test_partitions))
-            if (test_partitions is not None and chrom is None)
-            else None
+            list(range(test_partitions)) if test_partitions is not None else None
         ),
         chrom=chrom,
     )
+    vmt = vds.variant_data
+    vmt = vmt.filter_cols(vmt.meta.release & vmt.meta.consent_drop)
+    vmt = vmt.filter_rows(
+        (hl.agg.count() > 0) | vmt.locus.in_x_nonpar() | vmt.locus.in_y_nonpar()
+    )
+    rmt = vds.reference_data
+    rmt = rmt.filter_cols(hl.is_defined(vmt.cols()[rmt.col_key]))
+    vds = hl.vds.VariantDataset(rmt.filter_rows(hl.agg.count() > 0), vmt)
     logger.info(
         "VDS filtered to %s consent-withdrawal samples.", vds.variant_data.count_cols()
     )
@@ -687,7 +729,9 @@ def _consent_freq_ht(mt: hl.MatrixTable, test: bool, environment: str) -> hl.Tab
     ht = ht.select(
         freq=_int32_counts(ht.strata), age_hists=ht.hist_fields.age_hists
     ).select_globals(
-        freq_meta=gg.freq_meta, freq_meta_sample_count=gg.freq_meta_sample_count
+        freq_meta=gg.freq_meta,
+        freq_meta_sample_count=gg.freq_meta_sample_count,
+        **({GM_FINGERPRINT: gg[GM_FINGERPRINT]} if GM_FINGERPRINT in gg else {}),
     )
     return ht.checkpoint(new_temp_file("consent_freq_and_hists", "ht"))
 
@@ -699,9 +743,11 @@ def _subtract_consent(
     Subtract the consent-withdrawal counts and age histograms from the v4 table.
 
     Where the withdrawn samples have no row for a variant they are hom-ref or
-    uncalled there, so only their all-sites AN at the locus is subtracted. A count or
-    age-histogram bin can only go negative where a withdrawn genotype v4 never counted
-    is subtracted; it is set to 0, as v4 did for the samples it subtracted.
+    uncalled there, so only their all-sites AN at the locus is subtracted. That does
+    not happen on chrX and chrY non-PAR, where they have a row for every variant.
+
+    A count or age-histogram bin can only go negative where a withdrawn genotype v4
+    never counted is subtracted; it is set to 0, as v4 did for the samples it subtracted.
     ``n_negative_set_to_zero`` counts the strata whose AC or homozygote count was set
     to 0, ``n_an_set_to_zero`` those whose AN was, and ``n_an_below_ac`` the strata
     left with AN below AC.
@@ -715,12 +761,22 @@ def _subtract_consent(
     """
     # The diff drops withdrawn strata v4 lacks without an error, so check first.
     v4_meta = hl.eval(v4_ht.freq_meta)
-    consent_meta = hl.eval(consent_ht.freq_meta)
-    site_meta = hl.eval(consent_an_ht.strata_meta)
+    consent_meta, consent_counts = hl.eval(
+        (consent_ht.freq_meta, consent_ht.freq_meta_sample_count)
+    )
+    site_meta, site_counts = hl.eval(
+        (consent_an_ht.strata_meta, consent_an_ht.strata_sample_count)
+    )
     for name, meta in (("v4", v4_meta), ("the all-sites AN", site_meta)):
         missing = [m for m in consent_meta if m not in meta]
         if missing:
             raise ValueError(f"Withdrawn-sample strata missing from {name}: {missing}")
+    if list(consent_counts) != [site_counts[site_meta.index(m)] for m in consent_meta]:
+        raise ValueError(
+            "Withdrawn-sample counts differ between the group-membership HT and the"
+            " all-sites AN, so the two were built over different samples."
+        )
+    _check_same_group_membership(consent_ht, consent_an_ht, "gnomAD")
     consent = consent_ht[v4_ht.key]
     site_an = consent_an_ht[v4_ht.locus].AN
     hom_ref = hl.literal([site_meta.index(m) for m in consent_meta]).map(
@@ -787,8 +843,8 @@ def process_gnomad_dataset(
     :param an_environment: Environment (bucket) of the withdrawn samples' all-sites AN.
     :param test: Use test paths and restrict v4 to the consent sites.
     :param test_vds: Read the test VDS.
-    :param test_partitions: Keep only this many leading partitions. Ignored when
-        ``chrom`` is given.
+    :param test_partitions: Keep only this many leading partitions, of ``chrom``
+        when it is given.
     :param chrom: Single contig; the v4 table is scoped to it so a per-contig output
         holds only that contig.
     :return: Table with ``freq`` (``AC`` / ``AN`` / ``homozygote_count`` per
@@ -859,6 +915,8 @@ def select_final_dataset_fields(ht: hl.Table, dataset: str = "gnomad") -> hl.Tab
         if dataset == "aou":
             # Only AoU has downsamplings; the v4 genomes release carries none.
             final_globals.append("downsamplings")
+        if GM_FINGERPRINT in ht.globals:
+            final_globals.append(GM_FINGERPRINT)
         # --process-gnomad reports these after the write; the merge drops them.
         fields = (
             ["n_negative_set_to_zero", "n_an_set_to_zero", "n_an_below_ac"]
@@ -1155,6 +1213,13 @@ def _orchestrate_freq_fanout(args: argparse.Namespace, ht_path: str) -> None:
     """
     eligible, n_total, intervals_hash = _chunk_scope(args)
     commits, setup_cmd, script, submit = _relay_context(args)
+    if not args.batch_dry_run:
+        check_resume_commits(
+            ht_path,
+            intervals_hash,
+            dict(zip(("gnomad_qc", "gnomad_methods"), commits)),
+            args.overwrite,
+        )
     common = _relay_flags(args, chunk=True)
     scope = "region" if args.test_region else f"{len(eligible)}of{n_total}c"
 
@@ -1331,7 +1396,7 @@ def main(args):
             args.merge_inputs,
             args.merge_output,
             args.merge_coalesce_to,
-            same_globals=["freq_chunk_code"],
+            same_globals=["freq_chunk_code", "freq_chunk_intervals_hash"],
         )
         return
 
@@ -1372,21 +1437,40 @@ def main(args):
             canonical = get_ac_homalt_and_hists(
                 data_set=data_set, suffix=base_suffix, **freq_kwargs
             )
+            # The contigs coverage ran, which its own assemble step also uses.
+            layout, _ = _load_chunk_layout(args.an_environment, args.test, None)
+            layout_contigs = sorted({c["contig"] for c in layout["chunks"]})
+            contigs = args.contigs or layout_contigs
+            left_out = [c for c in layout_contigs if c not in contigs]
+            if left_out:
+                logger.warning(
+                    "--contigs leaves out %s; the assembled HT will have no rows there.",
+                    left_out,
+                )
             per_contig = [
                 get_ac_homalt_and_hists(
                     data_set=data_set,
                     suffix=combine_suffix(base_suffix, c),
                     **freq_kwargs,
                 )
-                for c in args.contigs
+                for c in contigs
             ]
             check_resource_existence(
                 input_step_resources={"per-contig-freq": per_contig},
                 output_step_resources={"assemble-chrom-freq": [canonical]},
                 overwrite=args.overwrite,
             )
+            # Fan-out tables record the code they ran; compare it when they do.
+            same_globals = (
+                ["freq_chunk_code"]
+                if "freq_chunk_code" in per_contig[0].ht().globals
+                else None
+            )
             union_and_write_hts(
-                [p.path for p in per_contig], canonical.path, args.n_partitions
+                [p.path for p in per_contig],
+                canonical.path,
+                args.n_partitions,
+                same_globals=same_globals,
             )
 
         if args.process_gnomad:
@@ -1476,13 +1560,18 @@ def main(args):
                 coverage_type="allele_number",
                 environment=args.an_environment,
             )
+            aou_an = coverage_and_an_path(
+                test=args.test, environment=args.an_environment
+            )
             check_resource_existence(
                 input_step_resources={
                     "process-gnomad": [gnomad_freq],
                     "process-aou": [aou_freq],
                     "export-an-release-files": [an_path],
+                    "compute_coverage.py for AoU": [aou_an],
                 }
             )
+            _check_same_group_membership(aou_freq.ht(), aou_an.ht(), "AoU")
             logger.info("Merging gnomAD and AoU frequencies...")
             ht = merge_gnomad_and_aou_frequencies(
                 gnomad_freq.ht(), aou_freq.ht(), hl.read_table(an_path)
@@ -1586,7 +1675,8 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         help=(
             "Run the AoU frequencies as one Batch job per coverage chunk so a single"
             " crash does not lose the run; combine the chunk HTs with"
-            " --merge-freq-chunks. Rerunning resumes from the chunks that are missing."
+            " --merge-freq-chunks. Rerunning resumes from the chunks that are missing,"
+            " and must use the same gnomad_qc and gnomad_methods commits."
         ),
     )
     steps.add_argument(
@@ -1598,7 +1688,8 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         "--merge-datasets",
         action="store_true",
         help=(
-            "Combine the gnomAD and AoU tables and add FAF, grpmax and inbreeding. AN"
+            "Combine the gnomAD and AoU tables and add FAF, grpmax and inbreeding."
+            " gnomAD keeps its own AN; AoU's AN, and the AN of variants gnomAD lacks,"
             " comes from the compute_coverage all-sites AN release."
         ),
     )
@@ -1625,7 +1716,10 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         "--contigs",
         nargs="+",
         default=None,
-        help="Contigs to union with --assemble-chrom-freq.",
+        help=(
+            "Contigs to union with --assemble-chrom-freq. Default: every contig in"
+            " the chunk layout."
+        ),
     )
 
     test_group = parser.add_argument_group("testing options")
@@ -1658,7 +1752,14 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
             " runs in parallel instead of in one partition. Default 48; 1 disables."
         ),
     )
-    test_group.add_argument("--test", action="store_true", help=argparse.SUPPRESS)
+    test_group.add_argument(
+        "--test",
+        action="store_true",
+        help=(
+            "Use the test paths. A single --process-aou or --process-gnomad job must"
+            " also limit what it reads (see the other test options)."
+        ),
+    )
 
     env_group = parser.add_argument_group("environment configuration")
     env_group.add_argument(
@@ -1836,8 +1937,8 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         "--methods-branch",
         default="main",
         help=(
-            "gnomad_methods branch or commit the relays pull, resolved to a commit"
-            " once per run. Default main."
+            "gnomad_methods branch, tag or full commit hash the relays pull, resolved"
+            " to a commit once per run. Default main."
         ),
     )
     fanout.add_argument(
@@ -1904,11 +2005,56 @@ if __name__ == "__main__":
         )
     if args.test_region and args.chrom:
         parser.error("--test-region already scopes the contig; do not pass --chrom.")
+    # Single-action entry points: each runs one unit, so another entry point or an
+    # in-process step given with it would be skipped or run out of order.
+    entry_points = {
+        "--use-batch-fanout": args.use_batch_fanout,
+        "--merge-freq-chunks": args.merge_freq_chunks,
+        "--assemble-chrom-freq": args.assemble_chrom_freq,
+        "--run-chunk": args.run_chunk,
+        "--run-merge": args.run_merge,
+    }
+    step_flags = {
+        "--process-gnomad": args.process_gnomad,
+        "--merge-datasets": args.merge_datasets,
+    }
+    active_entry = [f for f, v in entry_points.items() if v]
+    if len(active_entry) > 1:
+        parser.error(f"{', '.join(active_entry)} are mutually exclusive entry points.")
+    if active_entry:
+        # --process-aou names the step that the fan-out and its chunk merge run.
+        if active_entry[0] not in ("--use-batch-fanout", "--merge-freq-chunks"):
+            step_flags["--process-aou"] = args.process_aou
+        active_steps = [f for f, v in step_flags.items() if v]
+        if active_steps:
+            parser.error(
+                f"{active_entry[0]} runs on its own; run {', '.join(active_steps)}"
+                " in a separate invocation."
+            )
+    if args.batch_dry_run and not (args.use_batch_fanout or args.merge_freq_chunks):
+        parser.error(
+            "--batch-dry-run only applies to --use-batch-fanout or"
+            " --merge-freq-chunks; other steps would run for real."
+        )
+    if args.test_partitions is not None and (
+        args.use_batch_fanout or args.merge_freq_chunks
+    ):
+        parser.error(
+            "--test-partitions only scopes a single job; the fan-out reads every"
+            " chunk of the test layout. Use --test for the test paths."
+        )
+    if args.merge_datasets and args.chrom:
+        parser.error(
+            "--merge-datasets reads the contig-unscoped HTs; do not pass --chrom."
+        )
+    if args.assemble_chrom_freq and args.freq_output_suffix:
+        parser.error(
+            "--assemble-chrom-freq writes the HT --merge-datasets reads, so"
+            " --freq-output-suffix does not apply to it."
+        )
     if args.assemble_chrom_freq:
-        if not args.contigs:
-            parser.error("--assemble-chrom-freq requires --contigs.")
         # A contig listed twice would be unioned, and counted, twice.
-        args.contigs = list(dict.fromkeys(args.contigs))
+        args.contigs = list(dict.fromkeys(args.contigs or []))
         if args.chrom:
             parser.error(
                 "--assemble-chrom-freq writes the contig-unscoped HT; do not pass --chrom."

@@ -78,17 +78,25 @@ def resolve_methods_commit(ref: str) -> str:
     """
     if re.fullmatch(r"[0-9a-f]{40}", ref):
         return ref
-    refs = subprocess.check_output(
+    # Exact names: a bare name also matches every ref that ends in "/<name>". The
+    # "^{}" entry is the commit behind an annotated tag.
+    names = [f"refs/heads/{ref}", f"refs/tags/{ref}^{{}}", f"refs/tags/{ref}"]
+    out = subprocess.check_output(
         [
             "git",
             "ls-remote",
             "https://github.com/broadinstitute/gnomad_methods.git",
-            ref,
+            *names,
         ]
     )
-    if not refs:
-        raise ValueError(f"gnomad_methods has no branch or tag named {ref}.")
-    return refs.decode().split()[0]
+    found = dict(reversed(line.split()) for line in out.decode().splitlines())
+    for name in names:
+        if name in found:
+            return found[name]
+    raise ValueError(
+        f"gnomad_methods has no branch or tag named {ref}; pass a branch, a tag or"
+        " a full 40-character commit hash."
+    )
 
 
 def build_setup_command(
@@ -762,6 +770,38 @@ def write_failed_chunks_manifest(
     with hfs.open(path, "w") as f:
         f.write(json.dumps(payload, indent=2) + "\n")
     return path
+
+
+def check_resume_commits(
+    ht_path: str, intervals_hash: str, commits: Dict[str, str], overwrite: bool
+) -> None:
+    """
+    Stop a resumed fan-out whose code commits differ from the finished chunks'.
+
+    A merge that compares code commits refuses chunks from two runs, so this fails
+    before more chunks are paid for. The commits are kept beside the chunks.
+
+    :param ht_path: Final HT path.
+    :param intervals_hash: Layout hash.
+    :param commits: Repository name to the commit this run's relays check out.
+    :param overwrite: Whether this run rebuilds every chunk.
+    :return: None.
+    """
+    path = f"{_base(ht_path)}_chunks/{intervals_hash}/_code_commits.json"
+    resuming = not overwrite and list_present_chunk_indices(ht_path, intervals_hash)
+    if resuming and hfs.exists(path):
+        with hfs.open(path) as f:
+            previous = json.load(f)
+        if previous != commits:
+            raise SystemExit(
+                f"The finished chunks ran {previous} but this run would use"
+                f" {commits}, and the merge refuses chunks from different commits."
+                " Rerun on the earlier commits (check out that gnomad_qc commit and"
+                " pass that gnomad_methods commit to --methods-branch), or pass"
+                " --overwrite to rebuild every chunk."
+            )
+    with hfs.open(path, "w") as f:
+        f.write(json.dumps(commits, indent=2) + "\n")
 
 
 # ---------------------------------------------------------------------------

@@ -268,9 +268,10 @@ def get_ac_homalt_and_hists(
     suffix: Optional[str] = None,
 ) -> TableResource:
     """
-    Get the per-dataset AC, homozygote count and histogram Table for v5.
+    Get the per-dataset count and histogram Table for v5.
 
-    AN and AF are added when the datasets are merged, from the all-sites AN release.
+    The gnomAD Table carries its own AN. The AoU Table has AC and homozygote counts
+    only; its AN comes from the all-sites AN release when the datasets are merged.
 
     :param version: Version of annotation path to return.
     :param data_type: Data type of annotation resource ("genomes" or "exomes").
@@ -281,7 +282,7 @@ def get_ac_homalt_and_hists(
         "batch", or "dataproc".
     :param suffix: Optional suffix inserted before the ``.ht`` extension. Default is
         None (no suffix).
-    :return: Hail Table with per-stratum AC and homozygote counts and histograms.
+    :return: Hail Table with per-stratum counts and histograms.
     """
     _validate_environment(environment, _ALL_ENVIRONMENTS)
     assert data_set in ["aou", "gnomad"], "data_set must be either 'aou' or 'gnomad'"

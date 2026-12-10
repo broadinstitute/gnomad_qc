@@ -69,6 +69,7 @@ Usage Examples::
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import re
@@ -128,6 +129,7 @@ from gnomad_qc.v5.annotations.batch_fanout import (
     qob_sizing_flags,
     relay_context,
     resolve_commit,
+    resolve_methods_commit,
     run_chunk_fanout,
     select_chunks_for_contig,
     spans_sex_chromosome,
@@ -328,6 +330,33 @@ def get_group_membership_ht(
     # (the write below): a lazy naive_coalesce does not propagate through a
     # key-indexed join, so consumers cannot fix it themselves.
     return ht.naive_coalesce(GROUP_MEMBERSHIP_N_PARTITIONS)
+
+
+def _group_membership_fingerprint(ht: hl.Table) -> str:
+    """
+    Return a digest of which samples are in which groups.
+
+    ``generate_frequency.py`` compares it with the one stamped on the AN tables. The
+    per-group sample counts cannot do that: a regenerated downsampling keeps every
+    group's size and changes its samples.
+
+    :param ht: Group-membership HT keyed by sample.
+    :return: SHA-256 hex digest.
+    """
+    members = ht.aggregate(
+        hl.agg.collect(
+            (
+                ht.key[0],
+                hl.enumerate(ht.group_membership)
+                .filter(lambda x: x[1])
+                .map(lambda x: x[0]),
+            )
+        )
+    )
+    digest = hashlib.sha256()
+    for s, groups in sorted(members):
+        digest.update(f"{s}:{','.join(map(str, groups))}\n".encode())
+    return digest.hexdigest()
 
 
 def _results_environment(
@@ -694,6 +723,16 @@ def compute_all_release_stats_per_ref_site(
     ht = ht.annotate_globals(
         coverage_stats_meta_sample_count=ht.strata_sample_count[cov_group_idx],
     )
+    # Records which group-membership HT these counts were built with.
+    if (
+        group_membership_ht is not None
+        and "group_membership_fingerprint" in group_membership_ht.globals
+    ):
+        ht = ht.annotate_globals(
+            group_membership_fingerprint=(
+                group_membership_ht.index_globals().group_membership_fingerprint
+            )
+        )
     if project == "gnomad":
         cov_stats_expr = _cov_stats(ht.coverage_stats[0])
         ht = ht.transmute(**cov_stats_expr)
@@ -1822,9 +1861,12 @@ def _submit_orchestrator_batch(args: argparse.Namespace) -> None:
     :return: None.
     """
     commit = resolve_commit()
+    # Resolved here, where git exists, and forwarded so the orchestrator job and
+    # every relay it starts pull the same gnomad_methods commit.
+    methods_commit = resolve_methods_commit(args.methods_branch)
     setup_cmd, backend_kwargs, script = relay_context(
         commit,
-        args.methods_branch,
+        methods_commit,
         args.batch_billing_project,
         args.batch_remote_tmpdir,
         "compute_coverage.py",
@@ -1832,6 +1874,7 @@ def _submit_orchestrator_batch(args: argparse.Namespace) -> None:
         hail_version=HAIL_VERSION,
     )
     forwarded = [a for a in sys.argv[1:] if a != "--submit-orchestrator"]
+    forwarded += ["--methods-branch", methods_commit]
     command = f"export GNOMAD_QC_COMMIT={commit}\n{script} " + " ".join(
         shlex.quote(a) for a in forwarded
     )
@@ -1941,7 +1984,7 @@ def _orchestrate_coverage_batch(
     commit = resolve_commit()
     setup_cmd, backend_kwargs, script = relay_context(
         commit,
-        args.methods_branch,
+        resolve_methods_commit(args.methods_branch),
         args.batch_billing_project,
         args.batch_remote_tmpdir,
         "compute_coverage.py",
@@ -2032,7 +2075,7 @@ def _orchestrate_coverage_merge(
 
     setup_cmd, backend_kwargs, script = relay_context(
         resolve_commit(),
-        args.methods_branch,
+        resolve_methods_commit(args.methods_branch),
         args.batch_billing_project,
         args.batch_remote_tmpdir,
         "compute_coverage.py",
@@ -2325,6 +2368,14 @@ def main(args):
                 )
             # Already coalesced to GROUP_MEMBERSHIP_N_PARTITIONS in
             # get_group_membership_ht; writing materializes it for every consumer.
+            group_membership_ht = group_membership_ht.checkpoint(
+                new_temp_file("group_membership", "ht")
+            )
+            group_membership_ht = group_membership_ht.annotate_globals(
+                group_membership_fingerprint=_group_membership_fingerprint(
+                    group_membership_ht
+                )
+            )
             group_membership_ht.write(group_membership_ht_path, overwrite=overwrite)
 
         # --- COMPUTE (strict, single job): whole-VDS per-ref-site
@@ -3075,7 +3126,10 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         "--methods-branch",
         type=str,
         default="main",
-        help="Branch/commit of gnomad_methods to clone in chunk containers.",
+        help=(
+            "Branch, tag or full commit hash of gnomad_methods for the chunk"
+            " containers, resolved to a commit once per run."
+        ),
     )
     fanout_group.add_argument(
         "--batch-image",
