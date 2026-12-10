@@ -25,6 +25,7 @@ from gnomad.variant_qc.random_forest import (
     pretty_print_runs,
     save_model,
 )
+from gnomad.variant_qc.random_forest import train_rf as train_rf_spark
 from sklearn.ensemble import RandomForestClassifier
 
 from gnomad_qc.v5.resources.annotations import get_variant_qc_annotations
@@ -476,8 +477,8 @@ def train_rf(
         is trained, tested and its features importance read with the scikit-learn
         functions `train_rf_sklearn`, `apply_rf_model_sklearn` and
         `get_features_importance_sklearn`. Default is "rwb".
-    :param seed: Seed for the scikit-learn forest on "batch", also stored in the
-        globals. The Spark forest isn't seeded. Which training sites are sampled
+    :param seed: Seed for the forest (scikit-learn's on "batch", Spark's on "rwb" and
+        "dataproc"), also stored in the globals. Which training sites are sampled
         depends on Hail's global seed, which `main` sets to this same seed. Default
         is None, which leaves the forest unseeded.
     :return: Input `ht` annotated with training information and the RF model.
@@ -530,13 +531,15 @@ def train_rf(
         )
 
     # The Hail Batch backend has no Spark, so the RF is trained with scikit-learn.
-    sklearn_fns = {}
+    # Elsewhere it's gnomad_methods' Spark train_rf, given the seed the same way.
     if environment == "batch":
-        sklearn_fns = dict(
+        rf_fns = dict(
             train_rf_fn=functools.partial(train_rf_sklearn, seed=seed),
             apply_rf_model_fn=apply_rf_model_sklearn,
             get_features_importance_fn=get_features_importance_sklearn,
         )
+    else:
+        rf_fns = dict(train_rf_fn=functools.partial(train_rf_spark, seed=seed))
     rf_ht, rf_model = train_rf_model(
         rf_ht,
         rf_features=features,
@@ -548,7 +551,7 @@ def train_rf(
         test_expr=hl.literal(test_intervals).any(
             lambda interval: interval.contains(rf_ht.locus)
         ),
-        **sklearn_fns,
+        **rf_fns,
     )
 
     rf_ht = rf_ht.annotate_globals(
@@ -638,12 +641,12 @@ def main(args):
 
     # Training has two random steps: train_rf_model samples the TP/FP training sites
     # with Hail, and the forest picks bootstrap samples and split features. The seed
-    # fixes both: Hail's through its global seed, set at init, and the scikit-learn
-    # forest's through random_state (the Spark forest on rwb and dataproc isn't
-    # seeded). Without --seed, a random seed is picked, so runs still differ by
+    # fixes both: Hail's through its global seed, set at init, and the forest's through
+    # its own seed (scikit-learn's random_state on Batch, Spark's seed on rwb and
+    # dataproc). Without --seed, a random seed is picked, so runs still differ by
     # default. The seed used is logged and stored in the training HT globals and the
     # RF run list, so passing it back with --seed repeats a run with the same inputs
-    # and options on Batch (on rwb and dataproc, only the training sites).
+    # and options.
     # scikit-learn only accepts seeds from 0 to 2**32 - 1, so --seed is checked here,
     # before the training sites are sampled.
     seed = args.seed
@@ -952,11 +955,10 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
     rf_params.add_argument(
         "--seed",
         help=(
-            "Seed for sampling the training sites and for the scikit-learn RF (the"
-            " Spark RF isn't seeded), from 0 to 2**32 - 1. If not given, a random seed"
-            " is picked. The seed used is logged and stored in the training HT globals"
-            " and the RF run list, so passing it back repeats a run on Batch (on"
-            " rwb and dataproc, only the training sites)."
+            "Seed for sampling the training sites and for the RF, from 0 to 2**32 - 1."
+            " If not given, a random seed is picked. The seed used is logged and stored"
+            " in the training HT globals and the RF run list, so passing it back"
+            " repeats a run."
         ),
         type=int,
     )
