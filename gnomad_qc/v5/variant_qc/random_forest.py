@@ -5,7 +5,6 @@ import json
 import logging
 import math
 import pickle
-import pprint
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -24,7 +23,6 @@ from gnomad.variant_qc.random_forest import (
     pretty_print_runs,
     save_model,
 )
-from gnomad.variant_qc.training import sample_training_examples
 from sklearn.ensemble import RandomForestClassifier
 
 from gnomad_qc.v5.resources.annotations import get_variant_qc_annotations
@@ -118,54 +116,6 @@ def _get_rf_features_defined_expr(
             for f in features
         ]
     )
-
-
-def test_model_sklearn(
-    ht: hl.Table,
-    rf_model: Dict[str, Any],
-    features: List[str],
-    label: str,
-    prediction_col_name: str = "rf_prediction",
-) -> List[hl.Struct]:
-    """
-    Test a scikit-learn RF model on a set of examples with known labels.
-
-    Mirrors ``test_model`` from gnomad_methods: runs the model on the data, logs the
-    confusion matrix and accuracy, and returns the confusion matrix.
-
-    :param ht: Input Table.
-    :param rf_model: scikit-learn RF model.
-    :param features: Columns containing features that were used in the model.
-    :param label: Column containing label to be predicted.
-    :param prediction_col_name: Where to store the prediction. Default is
-        "rf_prediction".
-    :return: A list containing structs with {label, prediction, n}.
-    """
-    ht = apply_rf_model_sklearn(
-        ht.filter(hl.is_defined(ht[label])),
-        rf_model,
-        features,
-        label,
-        prediction_col_name=prediction_col_name,
-    )
-
-    test_results = (
-        ht.group_by(ht[prediction_col_name], ht[label])
-        .aggregate(n=hl.agg.count())
-        .collect()
-    )
-
-    # Print results.
-    df = pd.DataFrame(test_results)
-    df = df.pivot(index=label, columns=prediction_col_name, values="n")
-    logger.info("Testing results:\n%s", pprint.pformat(df))
-    logger.info(
-        "Accuracy: %f",
-        sum([x.n for x in test_results if x[label] == x[prediction_col_name]])
-        / sum([x.n for x in test_results]),
-    )
-
-    return test_results
 
 
 def apply_rf_model_sklearn(
@@ -451,83 +401,16 @@ def train_rf_sklearn(
     }
 
 
-def train_rf_model_sklearn(
-    ht: hl.Table,
-    rf_features: List[str],
-    tp_expr: hl.expr.BooleanExpression,
-    fp_expr: hl.expr.BooleanExpression,
-    fp_to_tp: float = 1.0,
-    num_trees: int = 500,
-    max_depth: int = 5,
-    test_expr: hl.expr.BooleanExpression = False,
-) -> Tuple[hl.Table, Dict[str, Any]]:
+def get_features_importance_sklearn(rf_model: Dict[str, Any]) -> Dict[str, float]:
     """
-    Perform scikit-learn random forest (RF) training using a Table annotated with features and training data.
+    Extract the features importance from a scikit-learn RF model.
 
-    Mirrors ``train_rf_model`` from gnomad_methods, but trains and tests the model
-    with ``train_rf_sklearn`` and ``test_model_sklearn``, so it runs on the Hail Batch
-    backend. The returned Table has the same annotations as in ``train_rf_model``.
+    Mirrors ``get_features_importance`` from gnomad_methods.
 
-    :param ht: Table annotated with features for the RF model and the positive and
-        negative training data.
-    :param rf_features: List of column names to use as features in the RF training.
-    :param tp_expr: TP training expression.
-    :param fp_expr: FP training expression.
-    :param fp_to_tp: Ratio of FPs to TPs for creating the RF model. If set to 0, all
-        training examples are used. Default is 1.0.
-    :param num_trees: Number of trees in the RF model. Default is 500.
-    :param max_depth: Maximum tree depth in the RF model. Default is 5.
-    :param test_expr: An expression specifying variants to hold out for testing and
-        use for evaluation only. Default is False.
-    :return: Table with TP and FP training sets used in the RF training and the
-        resulting scikit-learn RF model.
+    :param rf_model: scikit-learn RF model returned by ``train_rf_sklearn``.
+    :return: Dictionary of feature names to importance.
     """
-    ht = ht.annotate(_tp=tp_expr, _fp=fp_expr, rf_test=test_expr)
-
-    rf_ht = sample_training_examples(
-        ht, tp_expr=ht._tp, fp_expr=ht._fp, fp_to_tp=fp_to_tp, test_expr=ht.rf_test
-    )
-    ht = ht.annotate(rf_train=rf_ht[ht.key].train, rf_label=rf_ht[ht.key].label)
-
-    summary = ht.group_by("_tp", "_fp", "rf_train", "rf_label", "rf_test").aggregate(
-        n=hl.agg.count()
-    )
-    logger.info("Summary of TP/FP and RF training data:")
-    summary.show(n=20)
-
-    logger.info(
-        "Training RF model:\nfeatures: %s\nnum_tree: %d\nmax_depth:%d",
-        ",".join(rf_features),
-        num_trees,
-        max_depth,
-    )
-
-    rf_model = train_rf_sklearn(
-        ht.filter(ht.rf_train),
-        features=rf_features,
-        label="rf_label",
-        num_trees=num_trees,
-        max_depth=max_depth,
-    )
-
-    test_results = None
-    if test_expr is not None:
-        logger.info("Testing model on specified variants or intervals...")
-        test_ht = ht.filter(hl.is_defined(ht.rf_label) & ht.rf_test)
-        test_results = test_model_sklearn(
-            test_ht, rf_model, features=rf_features, label="rf_label"
-        )
-
-    features_importance = dict(
-        zip(rf_model["features"], rf_model["rf"].feature_importances_.tolist())
-    )
-    ht = ht.select_globals(
-        features_importance=features_importance,
-        features=rf_features,
-        test_results=test_results,
-    )
-
-    return ht.select("rf_train", "rf_label", "rf_test"), rf_model
+    return dict(zip(rf_model["features"], rf_model["rf"].feature_importances_.tolist()))
 
 
 def train_rf(
@@ -545,7 +428,7 @@ def train_rf(
     environment: str = "rwb",
 ) -> Tuple[hl.Table, Any]:
     """
-    Train random forest model using `train_rf_model`, or `train_rf_model_sklearn` on Batch.
+    Train random forest model using `train_rf_model`, with scikit-learn on Batch.
 
     :param ht: Table containing annotations needed for RF training.
     :param test: Whether to filter the input Table to `DENSE_TRIO_TEST_CHROMS` and
@@ -567,7 +450,9 @@ def train_rf(
     :param test_intervals: Specified interval(s) will be held out for testing and
         evaluation only. Default is "chr20".
     :param environment: Environment to run in. On "batch", which has no Spark, the RF
-        is trained with scikit-learn using `train_rf_model_sklearn`. Default is "rwb".
+        is trained, tested and its features importance read with the scikit-learn
+        functions `train_rf_sklearn`, `apply_rf_model_sklearn` and
+        `get_features_importance_sklearn`. Default is "rwb".
     :return: Input `ht` annotated with training information and the RF model.
     """
     if features is None:
@@ -618,8 +503,14 @@ def train_rf(
         )
 
     # The Hail Batch backend has no Spark, so the RF is trained with scikit-learn.
-    train_fn = train_rf_model_sklearn if environment == "batch" else train_rf_model
-    rf_ht, rf_model = train_fn(
+    sklearn_fns = {}
+    if environment == "batch":
+        sklearn_fns = dict(
+            train_rf_fn=train_rf_sklearn,
+            apply_rf_model_fn=apply_rf_model_sklearn,
+            get_features_importance_fn=get_features_importance_sklearn,
+        )
+    rf_ht, rf_model = train_rf_model(
         rf_ht,
         rf_features=features,
         tp_expr=rf_ht.tp,
@@ -630,6 +521,7 @@ def train_rf(
         test_expr=hl.literal(test_intervals).any(
             lambda interval: interval.contains(rf_ht.locus)
         ),
+        **sklearn_fns,
     )
 
     rf_ht = rf_ht.annotate_globals(
