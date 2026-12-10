@@ -636,7 +636,12 @@ def _prepare_consent_mt(
     :param chrom: Single contig to scope the load to.
     :return: Split dense MT of the withdrawn samples.
     """
+    # The loader's own sample filter costs about half as much, so the one below that
+    # keeps every chrX and chrY non-PAR variant runs only when the load can hold them.
+    has_sex_chrom = chrom in (None, "chrX", "chrY")
     vds = get_gnomad_v5_genomes_vds(
+        release_only=not has_sex_chrom,
+        consent_drop_only=not has_sex_chrom,
         test=test_vds,
         annotate_meta=True,
         filter_partitions=(
@@ -644,14 +649,15 @@ def _prepare_consent_mt(
         ),
         chrom=chrom,
     )
-    vmt = vds.variant_data
-    vmt = vmt.filter_cols(vmt.meta.release & vmt.meta.consent_drop)
-    vmt = vmt.filter_rows(
-        (hl.agg.count() > 0) | vmt.locus.in_x_nonpar() | vmt.locus.in_y_nonpar()
-    )
-    rmt = vds.reference_data
-    rmt = rmt.filter_cols(hl.is_defined(vmt.cols()[rmt.col_key]))
-    vds = hl.vds.VariantDataset(rmt.filter_rows(hl.agg.count() > 0), vmt)
+    if has_sex_chrom:
+        vmt = vds.variant_data
+        vmt = vmt.filter_cols(vmt.meta.release & vmt.meta.consent_drop)
+        vmt = vmt.filter_rows(
+            (hl.agg.count() > 0) | vmt.locus.in_x_nonpar() | vmt.locus.in_y_nonpar()
+        )
+        rmt = vds.reference_data
+        rmt = rmt.filter_cols(hl.is_defined(vmt.cols()[rmt.col_key]))
+        vds = hl.vds.VariantDataset(rmt.filter_rows(hl.agg.count() > 0), vmt)
     logger.info(
         "VDS filtered to %s consent-withdrawal samples.", vds.variant_data.count_cols()
     )
