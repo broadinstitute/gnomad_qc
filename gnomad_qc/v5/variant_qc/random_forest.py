@@ -639,11 +639,11 @@ def main(args):
     # Training has two random steps: train_rf_model samples the TP/FP training sites
     # with Hail, and the forest picks bootstrap samples and split features. The seed
     # fixes both: Hail's through its global seed, set at init, and the scikit-learn
-    # forest's through random_state (the Spark forest on rwb isn't seeded). Without
-    # --seed, a random seed is picked, so runs still differ by default. The seed used
-    # is logged and stored in the training HT globals and the RF run list, so passing
-    # it back with --seed repeats a run with the same inputs and options on Batch (on
-    # rwb, only the training sites).
+    # forest's through random_state (the Spark forest on rwb and dataproc isn't
+    # seeded). Without --seed, a random seed is picked, so runs still differ by
+    # default. The seed used is logged and stored in the training HT globals and the
+    # RF run list, so passing it back with --seed repeats a run with the same inputs
+    # and options on Batch (on rwb and dataproc, only the training sites).
     # scikit-learn only accepts seeds from 0 to 2**32 - 1, so --seed is checked here,
     # before the training sites are sampled.
     seed = args.seed
@@ -956,7 +956,7 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
             " Spark RF isn't seeded), from 0 to 2**32 - 1. If not given, a random seed"
             " is picked. The seed used is logged and stored in the training HT globals"
             " and the RF run list, so passing it back repeats a run on Batch (on"
-            " rwb, only the training sites)."
+            " rwb and dataproc, only the training sites)."
         ),
         type=int,
     )
