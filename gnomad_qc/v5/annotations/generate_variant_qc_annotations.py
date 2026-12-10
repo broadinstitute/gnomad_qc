@@ -956,6 +956,12 @@ def filter_to_consistent_sibling_pairs(sib_ht: hl.Table) -> hl.Table:
     with every other. A pair A-B is dropped if A has a sibling B lacks, or B has one
     A lacks, since that pattern points to unreliable sibling calls.
 
+    .. note::
+
+        This also drops the sibling pairs of a duplicate/twin pair that has another
+        sibling: the duplicate/twin row is not a sibling pair, and twins can't be
+        told apart from duplicates.
+
     :param sib_ht: Table of sibling pairs with sample IDs in ``i.s`` and ``j.s``.
     :return: `sib_ht` filtered to pairs whose samples have the same other siblings.
     """
@@ -981,8 +987,9 @@ def run_generate_sib_stats(
     ``SIBLING_SHARED_RARE_AC``) are used downstream, so before any per-entry work this
     function:
 
-        - Drops sibling pairs whose samples don't have the same other siblings
-          (see `filter_to_consistent_sibling_pairs`).
+        - Keeps sibling pairs with both samples in `vds`, then drops pairs whose
+          samples don't have the same other siblings (see
+          `filter_to_consistent_sibling_pairs`).
         - Filters the VDS to the samples in the kept sibling pairs and to
           autosomes, keeping only the entries the split and adj need.
         - Restricts to info HT sites with two nonsplit alleles and
@@ -998,7 +1005,15 @@ def run_generate_sib_stats(
         loci.
     :return: Table containing sibling stats.
     """
-    sib_ht = relatedness_ht.filter(relatedness_ht.relationship == SIBLINGS)
+    # Keep pairs with both samples in the VDS before the consistency filter:
+    # `relatedness_ht` also has gnomAD and non-high-quality samples, and e.g. a
+    # sibling's gnomAD duplicate would otherwise count as an extra sibling.
+    vds_samples_ht = vds.variant_data.cols()
+    sib_ht = relatedness_ht.filter(
+        (relatedness_ht.relationship == SIBLINGS)
+        & hl.is_defined(vds_samples_ht[relatedness_ht.i.s])
+        & hl.is_defined(vds_samples_ht[relatedness_ht.j.s])
+    )
     n_pairs = sib_ht.count()
     sib_ht = filter_to_consistent_sibling_pairs(sib_ht).checkpoint(
         hl.utils.new_temp_file("consistent_sib_pairs", "ht")

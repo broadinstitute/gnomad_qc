@@ -448,6 +448,7 @@ def get_variant_qc_annotations(
         Training sites (bool):
             - transmitted_singleton
             - sibling_singleton
+            - sibling_shared_rare
             - fail_hard_filters - (ht.AS_QD < 0.5) | (ht.AS_FS > 60) | (ht.AS_MQ < 30)
 
     :param test: Whether to use a tmp path for testing.
