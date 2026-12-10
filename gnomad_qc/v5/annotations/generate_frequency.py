@@ -1338,7 +1338,9 @@ def main(args):
     aou_out_suffix = combine_suffix(
         args.aou_freq_ht_suffix, args.chrom, args.freq_output_suffix
     )
-    gnomad_out_suffix = combine_suffix(args.chrom, args.freq_output_suffix)
+    gnomad_out_suffix = combine_suffix(
+        args.gnomad_freq_ht_suffix, args.chrom, args.freq_output_suffix
+    )
     freq_kwargs = {"test": args.test, "environment": args.environment}
     aou_freq = get_ac_homalt_and_hists(
         data_set="aou", suffix=aou_out_suffix, **freq_kwargs
@@ -1362,7 +1364,11 @@ def main(args):
     try:
         if args.assemble_chrom_freq:
             data_set = args.assemble_data_set
-            base_suffix = args.aou_freq_ht_suffix if data_set == "aou" else None
+            base_suffix = (
+                args.aou_freq_ht_suffix
+                if data_set == "aou"
+                else args.gnomad_freq_ht_suffix
+            )
             canonical = get_ac_homalt_and_hists(
                 data_set=data_set, suffix=base_suffix, **freq_kwargs
             )
@@ -1459,7 +1465,9 @@ def main(args):
                 output_step_resources={"merge-datasets": [merged]},
                 overwrite=args.overwrite,
             )
-            gnomad_freq = get_ac_homalt_and_hists(data_set="gnomad", **freq_kwargs)
+            gnomad_freq = get_ac_homalt_and_hists(
+                data_set="gnomad", suffix=args.gnomad_freq_ht_suffix, **freq_kwargs
+            )
             aou_freq = get_ac_homalt_and_hists(
                 data_set="aou", suffix=args.aou_freq_ht_suffix, **freq_kwargs
             )
@@ -1527,6 +1535,14 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Tag for the AoU freq HT so an experimental run does not overwrite the"
+            " default; applied to the write and to the read in --merge-datasets."
+        ),
+    )
+    parser.add_argument(
+        "--gnomad-freq-ht-suffix",
+        default=None,
+        help=(
+            "Tag for the gnomAD freq HT so an experimental run does not overwrite the"
             " default; applied to the write and to the read in --merge-datasets."
         ),
     )
