@@ -13,7 +13,7 @@ import hailtop.fs as hfs
 import numpy as np
 import pandas as pd
 from gnomad.resources.grch38.reference_data import telomeres_and_centromeres
-from gnomad.variant_qc.pipeline import INFO_FEATURES, NON_INFO_FEATURES, train_rf_model
+from gnomad.variant_qc.pipeline import INFO_FEATURES, train_rf_model
 from gnomad.variant_qc.random_forest import (
     apply_rf_model,
     check_ht_fields_for_spark,
@@ -46,8 +46,23 @@ logging.basicConfig(format="%(levelname)s (%(name)s %(lineno)s): %(message)s")
 logger = logging.getLogger("variant_qc_random_forest")
 logger.setLevel(logging.INFO)
 
-FEATURES = INFO_FEATURES + NON_INFO_FEATURES
-"""Combined list of all features used in the RF model."""
+FEATURES = [
+    "AS_MQRankSum",
+    "AS_pab_max",
+    "AS_ReadPosRankSum",
+    "AS_SOR",
+    "variant_type",
+    "allele_type",
+    "n_alt_alleles",
+    "has_star",
+]
+"""
+Default features used in the RF model.
+
+v4's features without AS_QD, since the v5 hard filters that label FPs use AS_QD,
+AS_FS and AS_MQ. was_mixed is also left out, as it is the same as variant_type
+"mixed".
+"""
 
 RF_COLS = {
     "label": "rf_label",
