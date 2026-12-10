@@ -1391,6 +1391,7 @@ def main(args):
                 output_step_resources={"process-gnomad": [gnomad_freq]},
                 overwrite=args.overwrite,
             )
+            logger.info("Generating gnomAD frequencies...")
             ht = process_gnomad_dataset(
                 environment=args.environment,
                 an_environment=args.an_environment,
@@ -1437,6 +1438,7 @@ def main(args):
                 output_step_resources={"process-aou": [aou_freq]},
                 overwrite=args.overwrite,
             )
+            logger.info("Generating AoU frequencies...")
             ht = process_aou_dataset(
                 environment=args.environment,
                 test=args.test,
@@ -1473,6 +1475,7 @@ def main(args):
                     "export-an-release-files": [an_path],
                 }
             )
+            logger.info("Merging gnomAD and AoU frequencies...")
             ht = merge_gnomad_and_aou_frequencies(
                 gnomad_freq.ht(), aou_freq.ht(), hl.read_table(an_path)
             )
@@ -1494,8 +1497,10 @@ def main(args):
                     " and AF are missing.",
                     n_no_an,
                 )
+            logger.info("Computing FAF, grpmax and inbreeding coefficient...")
             ht = calculate_faf_and_grpmax_annotations(ht)
             ht = select_final_dataset_fields(ht, dataset="merged")
+            logger.info("Writing final frequency Table...")
             ht.write(merged.path, overwrite=args.overwrite)
     finally:
         # On the batch backend the driver's log lives in Batch, not locally.
