@@ -1,10 +1,12 @@
 """Script for running random forest model on gnomAD v5 variant QC data."""
 
 import argparse
+import functools
 import json
 import logging
 import math
 import pickle
+import random
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -325,6 +327,7 @@ def train_rf_sklearn(
     label: str,
     num_trees: int = 500,
     max_depth: int = 5,
+    seed: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Train a scikit-learn RF model.
@@ -347,6 +350,9 @@ def train_rf_sklearn(
     :param label: Column containing the label to predict.
     :param num_trees: Number of trees to use. Default is 500.
     :param max_depth: Maximum tree depth. Default is 5.
+    :param seed: Seed for the forest (scikit-learn's ``random_state``), which picks
+        the bootstrap sample and the features considered at each split. Default is
+        None, which leaves the forest unseeded.
     :return: scikit-learn RF model: a dict with the fitted forest (``rf``),
         ``features``, ``labels``, and the StringIndexer labels of each string feature
         (``string_feature_labels``).
@@ -396,6 +402,7 @@ def train_rf_sklearn(
         max_depth=max_depth,
         max_features=math.ceil(math.sqrt(len(features))),
         n_jobs=-1,
+        random_state=seed,
     )
 
     # Train model.
@@ -441,6 +448,7 @@ def train_rf(
     filter_centromere_telomere: bool = False,
     test_intervals: Union[str, List[str]] = "chr20",
     environment: str = "rwb",
+    seed: Optional[int] = None,
 ) -> Tuple[hl.Table, Any]:
     """
     Train random forest model using `train_rf_model`, with scikit-learn on Batch.
@@ -468,6 +476,10 @@ def train_rf(
         is trained, tested and its features importance read with the scikit-learn
         functions `train_rf_sklearn`, `apply_rf_model_sklearn` and
         `get_features_importance_sklearn`. Default is "rwb".
+    :param seed: Seed for the scikit-learn forest on "batch", also stored in the
+        globals. The Spark forest isn't seeded. Which training sites are sampled
+        depends on Hail's global seed, which `main` sets to this same seed. Default
+        is None, which leaves the forest unseeded.
     :return: Input `ht` annotated with training information and the RF model.
     """
     if features is None:
@@ -521,7 +533,7 @@ def train_rf(
     sklearn_fns = {}
     if environment == "batch":
         sklearn_fns = dict(
-            train_rf_fn=train_rf_sklearn,
+            train_rf_fn=functools.partial(train_rf_sklearn, seed=seed),
             apply_rf_model_fn=apply_rf_model_sklearn,
             get_features_importance_fn=get_features_importance_sklearn,
         )
@@ -548,6 +560,8 @@ def train_rf(
         adj=adj,
         filter_centromere_telomere=filter_centromere_telomere,
         test_intervals=test_intervals,
+        # int64 so the type doesn't depend on the value.
+        seed=hl.literal(seed, hl.tint64),
     )
 
     ht = ht.select("tp", "fp").join(rf_ht, how="left")
@@ -577,6 +591,7 @@ def add_model_to_run_list(
         "sibling_singletons",
         "adj",
         "filter_centromere_telomere",
+        "seed",
     ]
     rf_output = ["test_intervals", "features_importance", "test_results"]
     rf_runs[model_id] = get_run_data(
@@ -621,12 +636,30 @@ def main(args):
     if args.model_id is not None and _validate_model_id(args.model_id) != "rf":
         raise ValueError(f"model_id must start with 'rf_', but got {args.model_id}")
 
+    # Training has two random steps: train_rf_model samples the TP/FP training sites
+    # with Hail, and the forest picks bootstrap samples and split features. The seed
+    # fixes both: Hail's through its global seed, set at init, and the scikit-learn
+    # forest's through random_state (the Spark forest on rwb isn't seeded). Without
+    # --seed, a random seed is picked, so runs still differ by default. The seed used
+    # is logged and stored in the training HT globals and the RF run list, so passing
+    # it back with --seed repeats a run with the same inputs and options on Batch (on
+    # rwb, only the training sites).
+    # scikit-learn only accepts seeds from 0 to 2**32 - 1, so --seed is checked here,
+    # before the training sites are sampled.
+    seed = args.seed
+    if seed is None:
+        seed = random.randrange(2**32)
+    elif not 0 <= seed < 2**32:
+        raise ValueError(f"--seed must be from 0 to 2**32 - 1, but got {seed}")
+    logger.info("Using seed %d.", seed)
+
     _init_hail(
         "random_forest",
         environment=environment,
         billing_project=args.gcp_billing_project,
         tmp_dir_days=args.tmp_dir_days,
         tmp_dir=f"{qc_temp_prefix(environment=environment, days=args.tmp_dir_days)}random_forest",
+        global_seed=seed,
         **_get_batch_resource_kwargs(args),
     )
 
@@ -688,6 +721,7 @@ def main(args):
                 filter_centromere_telomere=args.filter_centromere_telomere,
                 test_intervals=args.test_intervals,
                 environment=environment,
+                seed=seed,
             )
             # So --apply-rf can read the same annotations HT without --test-chrom.
             ht = ht.annotate_globals(
@@ -913,6 +947,17 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         "--max-depth",
         help="Maximum tree depth in the RF model. Default is 5.",
         default=5,
+        type=int,
+    )
+    rf_params.add_argument(
+        "--seed",
+        help=(
+            "Seed for sampling the training sites and for the scikit-learn RF (the"
+            " Spark RF isn't seeded), from 0 to 2**32 - 1. If not given, a random seed"
+            " is picked. The seed used is logged and stored in the training HT globals"
+            " and the RF run list, so passing it back repeats a run on Batch (on"
+            " rwb, only the training sites)."
+        ),
         type=int,
     )
 
