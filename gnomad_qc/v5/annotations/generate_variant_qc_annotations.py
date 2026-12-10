@@ -515,8 +515,8 @@ def create_sites_vcf_ht(
     """
     Import the AoU annotated sites-only VCF and reformat it into a HT.
 
-    Converts the array-typed AS_* annotations to scalars, drops fields redundant
-    with their AS_* versions, and adds `AS_lowqual`.
+    Converts the array-typed AS_* annotations to scalars, sets non-finite `AS_MQ`
+    to 0, drops fields redundant with their AS_* versions, and adds `AS_lowqual`.
 
     :param vcf_path: Path to the annotated sites-only VCF.
     :param header_path: Path to the header file for the VCF.
@@ -560,6 +560,13 @@ def create_sites_vcf_ht(
     }
 
     ht = ht.transmute(info=ht.info.annotate(**info_updates))
+    # AoU's AS_MQ divides by the allele's read count, so it is inf (or NaN) when
+    # there are no reads. Set it to 0, as gnomad_methods' get_as_info_expr did for v4.
+    ht = ht.annotate(
+        info=ht.info.annotate(
+            AS_MQ=hl.if_else(hl.is_finite(ht.info.AS_MQ), ht.info.AS_MQ, 0)
+        )
+    )
     ht = ht.annotate(
         info=ht.info.drop("SB", "QUALapprox", "VarDP", "SB_TABLE", "AS_RAW_MQ")
     )
