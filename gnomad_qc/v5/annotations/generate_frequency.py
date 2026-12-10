@@ -111,9 +111,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("v5_frequency")
 
-# Hail 0.2.137 runs on the Batch workers' Java 21. #TODO: Update to hail 0.2.140
+# The fan-out jobs run the Hail version in this image.
 DEFAULT_BATCH_IMAGE = (
-    "us-central1-docker.pkg.dev/broad-mpg-gnomad/images/v5_freq_batch:0.2.137"
+    "us-central1-docker.pkg.dev/broad-mpg-gnomad/images/v5_freq_batch:0.2.140"
 )
 AGE_HIST_BINS = (30, 80, 10)
 # Dropped from both datasets: gq_hist_all is built per site by compute_coverage.py.
