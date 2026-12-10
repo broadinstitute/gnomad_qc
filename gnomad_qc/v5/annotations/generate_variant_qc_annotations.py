@@ -1008,12 +1008,14 @@ def run_generate_sib_stats(
     # Keep pairs with both samples in the VDS before the consistency filter:
     # `relatedness_ht` also has gnomAD and non-high-quality samples, and e.g. a
     # sibling's gnomAD duplicate would otherwise count as an extra sibling.
+    # Filter to siblings first and checkpoint: each sample join re-keys (sorts) its
+    # left table, and the consistency filter reads the pairs several times.
     vds_samples_ht = vds.variant_data.cols()
-    sib_ht = relatedness_ht.filter(
-        (relatedness_ht.relationship == SIBLINGS)
-        & hl.is_defined(vds_samples_ht[relatedness_ht.i.s])
-        & hl.is_defined(vds_samples_ht[relatedness_ht.j.s])
-    )
+    sib_ht = relatedness_ht.filter(relatedness_ht.relationship == SIBLINGS)
+    sib_ht = sib_ht.filter(
+        hl.is_defined(vds_samples_ht[sib_ht.i.s])
+        & hl.is_defined(vds_samples_ht[sib_ht.j.s])
+    ).checkpoint(hl.utils.new_temp_file("sib_pairs", "ht"))
     n_pairs = sib_ht.count()
     sib_ht = filter_to_consistent_sibling_pairs(sib_ht).checkpoint(
         hl.utils.new_temp_file("consistent_sib_pairs", "ht")
