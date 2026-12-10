@@ -48,6 +48,7 @@ from gnomad.utils.annotations import (
     merge_array_expressions,
     merge_histograms,
     qual_hist_expr,
+    set_xx_y_metrics_to_na_expr,
 )
 from gnomad.utils.filtering import filter_arrays_by_meta
 from gnomad.utils.release import make_freq_index_dict_from_meta
@@ -994,12 +995,17 @@ def merge_gnomad_and_aou_frequencies(
     # Variants left with no raw carrier in either dataset (dead alleles, or carried
     # only by the withdrawn samples) are dropped, as v4's release filtered raw AC > 0.
     ht = ht.filter(ht.freq[freq_meta.index({"group": "raw"})].AC > 0)
-    return ht.annotate_globals(
+    ht = ht.annotate_globals(
         freq_meta=freq_meta,
         freq_meta_sample_count=sample_counts,
         age_distribution=merge_histograms(
             [g.age_distribution, g.aou_age_distribution], operation="sum"
         ),
+    )
+    # As in v3 and v4, XX strata have no call stats on chrY.
+    freq_index_dict = hl.literal(make_freq_index_dict_from_meta(hl.literal(freq_meta)))
+    return ht.annotate(
+        freq=set_xx_y_metrics_to_na_expr(ht, freq_index_dict_expr=freq_index_dict)
     )
 
 
