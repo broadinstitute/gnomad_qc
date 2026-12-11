@@ -27,6 +27,7 @@ Examples::
     generate_frequency.py --merge-datasets
 """
 
+import logging
 from collections.abc import Callable
 
 import hail as hl
@@ -34,13 +35,20 @@ from gnomad.sample_qc.sex import adjust_sex_ploidy
 from gnomad.utils.annotations import (
     _read_reduction_globals,
     age_hists_expr,
+    annotate_adj,
     expand_strata_array_from_leaves,
+    merge_array_expressions,
+    merge_histograms,
     qual_hist_expr,
 )
 from gnomad.utils.filtering import filter_arrays_by_meta
 from gnomad.utils.release import make_freq_index_dict_from_meta
+from hail.utils import new_temp_file
 
 from gnomad_qc.resource_utils import check_resource_existence
+from gnomad_qc.v3.resources.release import release_sites as v3_release_sites
+from gnomad_qc.v3.utils import hom_alt_depletion_fix
+from gnomad_qc.v4.resources.release import release_sites
 from gnomad_qc.v5.annotations.annotation_utils import annotate_adj_no_dp
 from gnomad_qc.v5.annotations.batch_fanout import (
     apply_path_suffix,
@@ -48,10 +56,16 @@ from gnomad_qc.v5.annotations.batch_fanout import (
     spans_sex_chromosome,
     split_intervals,
 )
-from gnomad_qc.v5.resources.annotations import group_membership
-from gnomad_qc.v5.resources.basics import get_aou_vds
+from gnomad_qc.v5.resources.annotations import coverage_and_an_path, group_membership
+from gnomad_qc.v5.resources.basics import get_aou_vds, get_gnomad_v5_genomes_vds
 from gnomad_qc.v5.resources.meta import meta
 
+logging.basicConfig(
+    format="%(levelname)s (%(name)s %(lineno)s): %(message)s",
+    level=logging.INFO,
+    force=True,
+)
+logger = logging.getLogger("v5_frequency")
 AGE_HIST_BINS = (30, 80, 10)
 # Dropped from both datasets: gq_hist_all is built per site by compute_coverage.py.
 ALL_SAMPLE_QUAL_HISTS = ("gq_hist_all", "dp_hist_all")
@@ -117,6 +131,35 @@ def _group_membership_ht(data_set: str, test: bool, environment: str) -> hl.Tabl
     return ht
 
 
+def _check_same_group_membership(freq_ht: hl.Table, an_ht: hl.Table, name: str) -> None:
+    """
+    Raise if the counts and the AN were built with different group-membership HTs.
+
+    ``compute_coverage.py`` stamps a digest of the samples in each group on the
+    group-membership HT and on its AN tables. Tables written before it did are not
+    compared.
+
+    :param freq_ht: Table carrying the fingerprint of the HT the counts used.
+    :param an_ht: AN table ``compute_coverage.py`` wrote.
+    :param name: Dataset name for the messages.
+    :return: None.
+    """
+    if GM_FINGERPRINT not in freq_ht.globals or GM_FINGERPRINT not in an_ht.globals:
+        logger.warning(
+            "%s tables carry no group-membership fingerprint, so only the sample"
+            " counts are compared.",
+            name,
+        )
+        return
+    used = hl.eval(freq_ht.globals[GM_FINGERPRINT])
+    an = hl.eval(an_ht.globals[GM_FINGERPRINT])
+    if used != an:
+        raise ValueError(
+            f"The {name} counts and AN were built with different group-membership"
+            f" HTs ({used[:12]} and {an[:12]}), so they cover different samples."
+        )
+
+
 def _carrier_hists(c: hl.expr.StructExpression) -> hl.expr.StructExpression:
     """
     Quality and age histogram aggregators over the carriers of one split row.
@@ -138,6 +181,45 @@ def _carrier_hists(c: hl.expr.StructExpression) -> hl.expr.StructExpression:
             ).drop(*ALL_SAMPLE_QUAL_HISTS),
         ),
         age_hists=age_hists_expr(c.adj, c.GT, c.age),
+    )
+
+
+def _merge_hist_struct(
+    hist1: hl.expr.StructExpression,
+    hist2: hl.expr.StructExpression,
+    operation: str = "sum",
+    set_negatives_to_zero: bool = False,
+) -> hl.expr.StructExpression:
+    """
+    Sum or subtract every histogram field of two histogram structs.
+
+    A histogram missing from ``hist2`` leaves ``hist1``'s. One missing from ``hist1``
+    takes ``hist2``'s for ``"sum"`` and stays missing for ``"diff"``, since there is
+    nothing to subtract from.
+
+    :param hist1: First struct of histograms.
+    :param hist2: Second struct with the same fields.
+    :param operation: ``"sum"`` or ``"diff"``.
+    :param set_negatives_to_zero: Set a negative ``"diff"`` bin, ``n_smaller`` or
+        ``n_larger`` to 0 instead of erroring. Default is False.
+    :return: Struct of merged histograms.
+    """
+
+    def _merge(h1, h2):
+        keep = hl.is_defined(h1)
+        if operation == "sum":
+            keep |= hl.is_defined(h2)
+        return hl.or_missing(
+            keep,
+            merge_histograms(
+                [h1, h2],
+                operation=operation,
+                set_negatives_to_zero=set_negatives_to_zero,
+            ),
+        )
+
+    return hl.struct(
+        **{field: _merge(hist1[field], hist2[field]) for field in hist1.dtype.fields}
     )
 
 
@@ -243,6 +325,42 @@ def _int32_counts(strata: hl.expr.ArrayExpression) -> hl.expr.ArrayExpression:
     """
     fields = strata.dtype.element_type.fields
     return strata.map(lambda s: hl.struct(**{f: hl.int32(s[f]) for f in fields}))
+
+
+def _merge_ac_homalt(
+    arrays: list[hl.expr.ArrayExpression],
+    metas: list[hl.expr.ArrayExpression],
+    sample_counts: list[hl.expr.ArrayExpression],
+    operation: str = "sum",
+    set_negatives_to_zero: bool = False,
+    fields: tuple[str, ...] = ("AC", "homozygote_count"),
+) -> tuple[hl.expr.ArrayExpression, list[dict[str, str]], hl.expr.ArrayExpression]:
+    """
+    Sum or subtract per-stratum counts, matching strata by meta.
+
+    A missing array or stratum counts as 0. The output keeps the first array's
+    strata order; ``"sum"`` appends strata found only in later arrays, ``"diff"``
+    keeps only the first array's strata and errors on a negative result.
+
+    :param arrays: ``freq`` arrays of count structs.
+    :param metas: ``freq_meta`` of each array.
+    :param sample_counts: ``freq_meta_sample_count`` of each array.
+    :param operation: ``"sum"`` or ``"diff"``.
+    :param set_negatives_to_zero: Set a negative ``"diff"`` count to 0 instead of
+        erroring; a negative sample count still errors. Default is False.
+    :param fields: Count fields of the structs. Default is AC and homozygote_count.
+    :return: ``(freq, freq_meta, freq_meta_sample_count)``.
+    """
+    freq, freq_meta = merge_array_expressions(
+        arrays,
+        metas,
+        operation=operation,
+        set_negatives_to_zero=set_negatives_to_zero,
+        struct_fields=list(fields),
+    )
+    # A negative sample count is a strata or sample mismatch, so it always errors.
+    counts, _ = merge_array_expressions(sample_counts, metas, operation=operation)
+    return freq, freq_meta, counts
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +558,298 @@ def process_aou_dataset(
         ),
     )
     return select_final_dataset_fields(ht, dataset="aou")
+
+
+# ---------------------------------------------------------------------------
+# gnomAD
+# ---------------------------------------------------------------------------
+
+
+def _prepare_consent_mt(
+    test_vds: bool = False,
+    test_partitions: int | None = None,
+    chrom: str | None = None,
+) -> hl.MatrixTable:
+    """
+    Load, split and densify the samples that withdrew consent after v4.
+
+    Dense so their AN is counted over the same genotypes as their AC, hom-ref
+    included, as v4's was.
+
+    A variant none of them has an entry for is dropped, and ``_subtract_consent``
+    takes their AN there from the all-sites AN. On chrX and chrY non-PAR every
+    variant is kept and counted here instead: the all-sites AN counts an XY hom-ref
+    call at a lower depth cutoff than v4's per-variant AN did.
+
+    :param test_vds: Read the test VDS.
+    :param test_partitions: Keep only this many leading partitions, of ``chrom``
+        when it is given.
+    :param chrom: Single contig to scope the load to.
+    :return: Split dense MT of the withdrawn samples.
+    """
+    # The loader's own sample filter costs about half as much, so the one below that
+    # keeps every chrX and chrY non-PAR variant runs only when the load can hold them.
+    has_sex_chrom = chrom in (None, "chrX", "chrY")
+    vds = get_gnomad_v5_genomes_vds(
+        release_only=not has_sex_chrom,
+        consent_drop_only=not has_sex_chrom,
+        test=test_vds,
+        annotate_meta=True,
+        filter_partitions=(
+            list(range(test_partitions)) if test_partitions is not None else None
+        ),
+        chrom=chrom,
+    )
+    if has_sex_chrom:
+        vmt = vds.variant_data
+        vmt = vmt.filter_cols(vmt.meta.release & vmt.meta.consent_drop)
+        vmt = vmt.filter_rows(
+            (hl.agg.count() > 0) | vmt.locus.in_x_nonpar() | vmt.locus.in_y_nonpar()
+        )
+        rmt = vds.reference_data
+        rmt = rmt.filter_cols(hl.is_defined(vmt.cols()[rmt.col_key]))
+        vds = hl.vds.VariantDataset(rmt.filter_rows(hl.agg.count() > 0), vmt)
+    logger.info(
+        "VDS filtered to %s consent-withdrawal samples.", vds.variant_data.count_cols()
+    )
+    # Few samples, so fewer, fuller partitions: the QoB driver collects one result per
+    # partition and died at chr22's 1,480.
+    n_parts = max(1, vds.variant_data.n_partitions() // 15)
+    vmt = vds.variant_data.naive_coalesce(n_parts)
+    meta = vmt.meta
+    vmt = vmt.select_cols(
+        sex_karyotype=meta.sex_imputation.sex_karyotype,
+        # v3.1 fell back to the bin midpoint when the exact age was missing.
+        age=hl.coalesce(meta.project_meta.age, meta.project_meta.age_alt),
+    )
+    # LPL stays so the split recalculates GQ from the downcoded PL, as it did for
+    # v3.1; without it the site-level GQ is kept and adj changes at multi-allelic
+    # sites.
+    vmt = vmt.select_entries(
+        "LA", "LAD", "LPL", "DP", "GQ", "LGT", _het_non_ref=vmt.LGT.is_het_non_ref()
+    )
+    vds = hl.vds.VariantDataset(vds.reference_data.naive_coalesce(n_parts), vmt)
+    vds = vds.checkpoint(new_temp_file("consent_samples_vds", "vds"))
+    return hl.vds.to_dense_mt(hl.vds.split_multi(vds, filter_changed_loci=True))
+
+
+def _consent_freq_ht(mt: hl.MatrixTable, test: bool, environment: str) -> hl.Table:
+    """
+    AC, AN, homozygote counts and age histograms of the consent-withdrawal samples.
+
+    The strata and samples are the ones ``compute_coverage.py`` subtracted from the
+    v4 all-sites AN.
+
+    :param mt: Split dense MT from :func:`_prepare_consent_mt`.
+    :param test: Use test paths.
+    :param environment: Compute environment.
+    :return: Table with ``freq`` (``AC`` / ``AN`` / ``homozygote_count`` per
+        stratum), ``age_hists`` and the strata globals.
+    """
+    # v3.1's order, which v4 inherited: adj, then sex ploidy, then the hom-alt fix.
+    # v4 counted with the het-ref AB reading gnomad_methods had before 0.9.1.
+    mt = annotate_adj(mt, legacy_het_ab=True)
+    mt = adjust_sex_ploidy(mt, mt.sex_karyotype, xy_str="XY", xx_str="XX")
+    v30 = v3_release_sites(public=True).versions["3.0"].ht()[mt.row_key]
+    # Alleles carried by no v3.0 release sample have no row in the public v3.0
+    # release. The internal v3.0 table v3.1's hom-alt fix read gave them AF 0, so use
+    # 0. Where that AF was missing instead, the subtraction zeroes and counts the
+    # resulting negatives.
+    mt = mt.annotate_rows(_v30_af=hl.if_else(hl.is_defined(v30), v30.freq[0].AF, 0.0))
+    mt = mt.annotate_entries(
+        GT=hom_alt_depletion_fix(
+            mt.GT,
+            # Where the v3.0 AF is missing, v4 has v3.1.1's fix, which turned every het
+            # with AB above 0.9 or missing into a missing call, het non-ref or not.
+            het_non_ref_expr=mt._het_non_ref & hl.is_defined(mt._v30_af),
+            af_expr=mt._v30_af,
+            ab_expr=mt.AD[1] / mt.DP,
+            use_v3_1_correction=True,
+        ),
+        # v4's age histograms predate the v3.1.2 het non-ref patch, so skip its check.
+        _age_GT=hom_alt_depletion_fix(
+            mt.GT,
+            het_non_ref_expr=hl.bool(False),
+            af_expr=mt._v30_af,
+            ab_expr=mt.AD[1] / mt.DP,
+            use_v3_1_correction=True,
+        ),
+    )
+    gm_ht = _group_membership_ht("gnomad", test, environment)
+    ht = _aggregate_carriers(
+        _localize_carriers(mt, gm_ht),
+        gm_ht,
+        lambda c: hl.struct(age_hists=age_hists_expr(c.adj, c._age_GT, c.age)),
+        with_an=True,
+    )
+    gg = gm_ht.index_globals()
+    ht = ht.select(
+        freq=_int32_counts(ht.strata), age_hists=ht.hist_fields.age_hists
+    ).select_globals(
+        freq_meta=gg.freq_meta,
+        freq_meta_sample_count=gg.freq_meta_sample_count,
+        **({GM_FINGERPRINT: gg[GM_FINGERPRINT]} if GM_FINGERPRINT in gg else {}),
+    )
+    return ht.checkpoint(new_temp_file("consent_freq_and_hists", "ht"))
+
+
+def _subtract_consent(
+    v4_ht: hl.Table, consent_ht: hl.Table, consent_an_ht: hl.Table
+) -> hl.Table:
+    """
+    Subtract the consent-withdrawal counts and age histograms from the v4 table.
+
+    Where the withdrawn samples have no row for a variant they are hom-ref or
+    uncalled there, so only their all-sites AN at the locus is subtracted. That does
+    not happen on chrX and chrY non-PAR, where they have a row for every variant.
+
+    A count or age-histogram bin can only go negative where a withdrawn genotype v4
+    never counted is subtracted; it is set to 0, as v4 did for the samples it subtracted.
+    ``n_negative_set_to_zero`` counts the strata whose AC or homozygote count was set
+    to 0, ``n_an_set_to_zero`` those whose AN was, and ``n_an_below_ac`` the strata
+    left with AN below AC.
+
+    :param v4_ht: v4 release table with ``freq`` of ``AC`` / ``AN`` /
+        ``homozygote_count`` structs.
+    :param consent_ht: Table from :func:`_consent_freq_ht`.
+    :param consent_an_ht: All-sites AN of the withdrawn samples, keyed by locus.
+    :return: v4 table with ``freq``, ``histograms.age_hists`` and the strata
+        globals updated, and the three counts above added.
+    """
+    # The diff drops withdrawn strata v4 lacks without an error, so check first.
+    v4_meta = hl.eval(v4_ht.freq_meta)
+    consent_meta, consent_counts = hl.eval(
+        (consent_ht.freq_meta, consent_ht.freq_meta_sample_count)
+    )
+    site_meta, site_counts = hl.eval(
+        (consent_an_ht.strata_meta, consent_an_ht.strata_sample_count)
+    )
+    for name, meta in (("v4", v4_meta), ("the all-sites AN", site_meta)):
+        missing = [m for m in consent_meta if m not in meta]
+        if missing:
+            raise ValueError(f"Withdrawn-sample strata missing from {name}: {missing}")
+    if list(consent_counts) != [site_counts[site_meta.index(m)] for m in consent_meta]:
+        raise ValueError(
+            "Withdrawn-sample counts differ between the group-membership HT and the"
+            " all-sites AN, so the two were built over different samples."
+        )
+    _check_same_group_membership(consent_ht, consent_an_ht, "gnomAD")
+    consent = consent_ht[v4_ht.key]
+    site_an = consent_an_ht[v4_ht.locus].AN
+    hom_ref = hl.literal([site_meta.index(m) for m in consent_meta]).map(
+        lambda i: hl.struct(
+            AC=0, AN=hl.int32(hl.or_else(site_an[i], 0)), homozygote_count=0
+        )
+    )
+    ht = v4_ht.annotate(
+        consent_freq=hl.or_else(consent.freq, hom_ref),
+        consent_age_hists=consent.age_hists,
+    )
+    ht = ht.annotate_globals(
+        consent_freq_meta=consent_ht.index_globals().freq_meta,
+        consent_freq_meta_sample_count=consent_ht.index_globals().freq_meta_sample_count,
+    )
+    g = ht.index_globals()
+    freq, freq_meta, counts = _merge_ac_homalt(
+        [ht.freq, ht.consent_freq],
+        [g.freq_meta, g.consent_freq_meta],
+        [g.freq_meta_sample_count, g.consent_freq_meta_sample_count],
+        operation="diff",
+        set_negatives_to_zero=True,
+        fields=("AC", "AN", "homozygote_count"),
+    )
+    # Strata where the withdrawn counts exceed v4's, so the diff above was set to 0.
+    excess, _ = merge_array_expressions(
+        [ht.consent_freq, ht.freq],
+        [g.consent_freq_meta, g.freq_meta],
+        operation="diff",
+        set_negatives_to_zero=True,
+        struct_fields=["AC", "AN", "homozygote_count"],
+    )
+    ht = ht.annotate(
+        freq=freq,
+        n_negative_set_to_zero=hl.len(
+            excess.filter(lambda x: (x.AC > 0) | (x.homozygote_count > 0))
+        ),
+        n_an_set_to_zero=hl.len(excess.filter(lambda x: x.AN > 0)),
+        n_an_below_ac=hl.len(freq.filter(lambda x: x.AC > x.AN)),
+        histograms=ht.histograms.annotate(
+            age_hists=_merge_hist_struct(
+                ht.histograms.age_hists,
+                ht.consent_age_hists,
+                operation="diff",
+                set_negatives_to_zero=True,
+            )
+        ),
+    ).drop("consent_freq", "consent_age_hists")
+    return ht.annotate_globals(freq_meta=freq_meta, freq_meta_sample_count=counts)
+
+
+def process_gnomad_dataset(
+    environment: str,
+    an_environment: str,
+    test: bool = False,
+    test_vds: bool = False,
+    test_partitions: int | None = None,
+    chrom: str | None = None,
+) -> hl.Table:
+    """
+    Build the gnomAD v5 count and histogram table from the v4 release.
+
+    :param environment: Compute environment.
+    :param an_environment: Environment (bucket) of the withdrawn samples' all-sites AN.
+    :param test: Use test paths and restrict v4 to the consent sites.
+    :param test_vds: Read the test VDS.
+    :param test_partitions: Keep only this many leading partitions, of ``chrom``
+        when it is given.
+    :param chrom: Single contig; the v4 table is scoped to it so a per-contig output
+        holds only that contig.
+    :return: Table with ``freq`` (``AC`` / ``AN`` / ``homozygote_count`` per
+        stratum), ``histograms``, ``n_negative_set_to_zero``, ``n_an_set_to_zero``
+        and ``n_an_below_ac``.
+    """
+    v4_ht = release_sites(data_type="genomes").ht()
+    # The HGDP/1KG subset strata have no all-sites AN to merge with AoU, so v5 drops
+    # them, as the v4.1 joint release did.
+    freq_meta, arrays = filter_arrays_by_meta(
+        v4_ht.freq_meta,
+        {
+            "freq": v4_ht.freq,
+            "freq_meta_sample_count": v4_ht.index_globals().freq_meta_sample_count,
+        },
+        items_to_filter=["subset"],
+        keep=False,
+    )
+    v4_ht = v4_ht.select(
+        freq=arrays["freq"].map(lambda f: f.select("AC", "AN", "homozygote_count")),
+        # v4 copied these from the v3.1.2 release, so variants new in v4 have none.
+        # Only the age histograms are adjusted for the withdrawn samples, below.
+        histograms=v4_ht.histograms.select(
+            qual_hists=v4_ht.histograms.qual_hists.drop(*ALL_SAMPLE_QUAL_HISTS),
+            age_hists=v4_ht.histograms.age_hists,
+        ),
+    ).select_globals(
+        freq_meta=freq_meta,
+        freq_meta_sample_count=arrays["freq_meta_sample_count"],
+    )
+    if chrom:
+        v4_ht = hl.filter_intervals(v4_ht, [hl.parse_locus_interval(chrom)])
+    mt = _prepare_consent_mt(test_vds, test_partitions, chrom)
+    consent_ht = _consent_freq_ht(mt, test, environment)
+    if test:
+        v4_ht = v4_ht.filter(hl.is_defined(consent_ht[v4_ht.key]))
+        v4_ht = v4_ht.naive_coalesce(100).checkpoint(new_temp_file("v4_test", "ht"))
+    consent_an_ht = coverage_and_an_path(
+        test=test, data_set="gnomad", environment=an_environment
+    ).ht()
+    ht = _subtract_consent(v4_ht, consent_ht, consent_an_ht)
+    # Recomputed from the v5 meta, which already excludes the withdrawn samples,
+    # rather than subtracted from v4's global.
+    release = _release_meta("gnomad", environment)
+    ht = ht.annotate_globals(
+        age_distribution=release.aggregate(hl.agg.hist(release.age, *AGE_HIST_BINS))
+    )
+    return select_final_dataset_fields(ht, dataset="gnomad")
 
 
 # ---------------------------------------------------------------------------
