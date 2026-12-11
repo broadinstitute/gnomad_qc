@@ -133,9 +133,7 @@ class _Tee:
         return getattr(self._stream, name)
 
 
-def _save_output_at_exit(
-    log_name: str, dest: str, requester_pays_config: Optional[str] = None
-) -> None:
+def _save_output_at_exit(log_name: str, dest: str, requester_pays_config: str) -> None:
     """
     Copy this process's terminal output to `dest` when the process exits.
 
@@ -146,7 +144,7 @@ def _save_output_at_exit(
 
     :param log_name: Base name for the local temp file.
     :param dest: Destination URI for the saved output.
-    :param requester_pays_config: GCS requester pays billing project. Default is None.
+    :param requester_pays_config: GCS requester pays billing project.
     :return: None.
     """
     fd, local_path = tempfile.mkstemp(prefix=f"{log_name}.", suffix=".log")
@@ -175,10 +173,10 @@ def _save_output_at_exit(
                 "-c",
                 "import sys, hailtop.fs as hfs; "
                 "hfs.copy(sys.argv[1], sys.argv[2], "
-                "requester_pays_config=sys.argv[3] or None)",
+                "requester_pays_config=sys.argv[3])",
                 local_path,
                 dest,
-                requester_pays_config or "",
+                requester_pays_config,
             ],
             capture_output=True,
             text=True,
@@ -256,6 +254,7 @@ def _init_hail(
             )
         batch_id = int(env_batch_id)
 
+    billing_project = billing_project or "broad-mpg-gnomad"
     log = (
         f"/home/jupyter/workspaces/gnomadproduction/{log_name}.log"
         if environment == "rwb"
@@ -267,11 +266,7 @@ def _init_hail(
         # Timestamp the log path so each run's saved output is kept separately.
         log = f"{log.removesuffix('.log')}.{datetime.now():%Y%m%d_%H%M%S}.log"
         if save_output:
-            _save_output_at_exit(
-                log_name,
-                log,
-                requester_pays_config=billing_project or "broad-mpg-gnomad",
-            )
+            _save_output_at_exit(log_name, log, billing_project)
     init_kwargs = {
         "log": log,
         "tmp_dir": qc_temp_prefix(environment=environment, days=tmp_dir_days),
@@ -281,9 +276,7 @@ def _init_hail(
         init_kwargs.update(
             {
                 "backend": "batch",
-                "gcs_requester_pays_configuration": (
-                    billing_project or "broad-mpg-gnomad"
-                ),
+                "gcs_requester_pays_configuration": billing_project,
                 "regions": ["us-central1"],
             }
         )
