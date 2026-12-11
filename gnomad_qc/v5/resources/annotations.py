@@ -1,5 +1,6 @@
 """Script containing annotation related resources."""
 
+import itertools
 from typing import Optional
 
 from gnomad.resources.resource_utils import TableResource, VersionedTableResource
@@ -447,6 +448,7 @@ def get_variant_qc_annotations(
         Training sites (bool):
             - transmitted_singleton
             - sibling_singleton
+            - sibling_shared_rare
             - fail_hard_filters - (ht.AS_QD < 0.5) | (ht.AS_FS > 60) | (ht.AS_MQ < 30)
 
     :param test: Whether to use a tmp path for testing.
@@ -465,6 +467,33 @@ def get_variant_qc_annotations(
     )
 
 
+TRUE_POSITIVE_TYPES = (
+    "transmitted_singleton",
+    "sibling_singleton",
+    "sibling_shared_rare",
+)
+"""Training sets that can go into a true positive VCF, in the order used in its file name."""
+
+
+def get_true_positive_type(
+    transmitted_singletons: bool = False,
+    sibling_singletons: bool = False,
+    sibling_shared_rare: bool = False,
+) -> Optional[str]:
+    """
+    Get the true positive type name for the selected training sets.
+
+    :param transmitted_singletons: Whether to include transmitted singletons.
+    :param sibling_singletons: Whether to include sibling singletons.
+    :param sibling_shared_rare: Whether to include rare sibling-shared variants.
+    :return: Selected types from ``TRUE_POSITIVE_TYPES`` joined by ".", e.g.
+        "transmitted_singleton.sibling_shared_rare", or None if none are selected.
+    """
+    selected = [transmitted_singletons, sibling_singletons, sibling_shared_rare]
+    parts = [t for t, keep in zip(TRUE_POSITIVE_TYPES, selected) if keep]
+    return ".".join(parts) or None
+
+
 def get_true_positive_vcf_path(
     version: str = CURRENT_ANNOTATION_VERSION,
     test: bool = False,
@@ -478,17 +507,16 @@ def get_true_positive_vcf_path(
     :param version: Version of true positive VCF path to return. Default is CURRENT_ANNOTATION_VERSION.
     :param test: Whether to use a tmp path for testing. Default is False.
     :param adj: Whether to use adj genotypes. Default is False.
-    :param true_positive_type: Type of true positive VCF path to return. Should be one
-        of "transmitted_singleton", "sibling_singleton", or
-        "transmitted_singleton.sibling_singleton". Default is "transmitted_singleton".
+    :param true_positive_type: Type of true positive VCF path to return, as returned
+        by `get_true_positive_type`. Default is "transmitted_singleton".
     :param environment: Environment to use. Default is "batch". Must be one of "rwb", "batch", or "dataproc".
     :return: String for the path to the true positive VCF.
     """
     _validate_environment(environment, _ALL_ENVIRONMENTS)
     tp_types = [
-        "transmitted_singleton",
-        "sibling_singleton",
-        "transmitted_singleton.sibling_singleton",
+        get_true_positive_type(*keep)
+        for keep in itertools.product([False, True], repeat=len(TRUE_POSITIVE_TYPES))
+        if any(keep)
     ]
     if true_positive_type not in tp_types:
         raise ValueError(f"true_positive_type must be one of {tp_types}")
