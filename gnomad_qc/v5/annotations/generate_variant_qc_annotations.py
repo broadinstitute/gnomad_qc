@@ -67,7 +67,7 @@ logger = logging.getLogger("generate_variant_qc_annotations")
 logger.setLevel(logging.INFO)
 
 SIBLING_SHARED_RARE_AC = (3, 9)
-"""Inclusive AC range for rare variants whose carriers are all het and share with a sibling."""
+"""AC range (inclusive) for ``sibling_shared_rare``: every carrier is het and has a sibling who also carries the variant."""
 
 
 @functools.lru_cache(maxsize=None)
@@ -957,32 +957,32 @@ def run_generate_sib_stats(
     Generate sibling stats from the AoU VDS and relatedness info.
 
     Only sibling singletons (AC == 2) and rare sibling-shared variants (AC within
-    ``SIBLING_SHARED_RARE_AC``) are used downstream, so before any per-entry work this
-    function:
+    ``SIBLING_SHARED_RARE_AC``) are used downstream, so before any work on genotypes
+    this function:
 
-        - Keeps sibling pairs with both samples in `vds`, then drops pairs whose
-          samples don't have the same other siblings (see
+        - Keeps sibling pairs with both samples in `vds`, then drops pairs whose two
+          samples have different other siblings (see
           `filter_to_consistent_sibling_pairs`).
         - Filters the VDS to the samples in the kept sibling pairs and to
           autosomes, keeping only the entries the split and adj need.
-        - Restricts to info HT sites with two nonsplit alleles and
-          AC_high_quality_raw or AC_high_quality from 2 to the maximum of
-          ``SIBLING_SHARED_RARE_AC``: a locus prefilter before `sparse_split_multi`,
-          then an exact-key semi-join after it.
+        - Keeps info HT sites that had two alleles before splitting, with
+          AC_high_quality_raw or AC_high_quality from 2 to the top of
+          ``SIBLING_SHARED_RARE_AC``. Rows are filtered by locus before
+          `sparse_split_multi` and by locus and alleles after it.
 
-    :param vds: AoU VariantDataset. Load with `remove_dead_alleles=False`: the
-        dead-allele recode is a full-width per-row LA aggregation that sibling stats
-        don't need (bi-allelic rare sites only).
+    :param vds: AoU VariantDataset. Load with `remove_dead_alleles=False`: removing
+        dead alleles aggregates LA over every sample in each row, and sibling stats
+        don't need it because they only use rare bi-allelic sites.
     :param relatedness_ht: Table containing relatedness info.
-    :param info_ht_path: Path to the info HT (with AC_info), used to restrict to rare
-        loci.
+    :param info_ht_path: Path to the info HT (with AC_info), used to keep only rare
+        sites.
     :return: Table containing sibling stats.
     """
-    # Keep pairs with both samples in the VDS before the consistency filter:
-    # `relatedness_ht` also has gnomAD and non-high-quality samples, and e.g. a
-    # sibling's gnomAD duplicate would otherwise count as an extra sibling.
-    # Filter to siblings first and checkpoint: each sample join re-keys (sorts) its
-    # left table, and the consistency filter reads the pairs several times.
+    # Drop pairs with a sample missing from the VDS before checking that siblings
+    # match. `relatedness_ht` also has gnomAD samples and samples that aren't high
+    # quality; for example, a sibling's gnomAD duplicate would otherwise look like an
+    # extra sibling. Filter to sibling pairs and checkpoint first: each sample lookup
+    # sorts the pairs table, and the consistency filter reads the pairs several times.
     vds_samples_ht = vds.variant_data.cols()
     sib_ht = relatedness_ht.filter(relatedness_ht.relationship == SIBLINGS)
     sib_ht = sib_ht.filter(
@@ -1070,7 +1070,7 @@ def create_variant_qc_annotation_ht(
             - transmitted_singleton
             - sibling_singleton
             - sibling_shared_rare - AC within ``SIBLING_SHARED_RARE_AC``, and every
-              carrier is het and shares the variant with a sibling
+              carrier is het and has a sibling who also carries the variant
             - fail_hard_filters - (ht.AS_QD < 0.5) | (ht.AS_FS > 60) | (ht.AS_MQ < 30)
 
     :param info_ht: Info Table with split multi-allelics.
@@ -1131,8 +1131,9 @@ def create_variant_qc_annotation_ht(
     min_ac, max_ac = SIBLING_SHARED_RARE_AC
     for group in GROUPS:
         ac = ht[f"AC_high_quality{'' if group == 'adj' else '_raw'}"]
-        # Samples who carry the variant and have a sibling who also carries it. This
-        # equals AC only when every carrier is het and shares it with a sibling.
+        # n_sib_sharing_carriers counts carriers who have a sibling who also carries
+        # the variant. It equals AC only when every carrier is het and has such a
+        # sibling.
         select_dict[f"sibling_shared_rare_{group}"] = hl.or_else(
             (ac >= min_ac)
             & (ac <= max_ac)
@@ -3189,9 +3190,9 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
     tp_vcf_args.add_argument(
         "--sibling-shared-rare",
         help=(
-            "Include rare sibling-shared variants (AC 3-9, every carrier het and"
-            " sharing with a sibling) in the exports of true positive variants to VCF"
-            " files."
+            "Include rare sibling-shared variants (AC 3-9, where every carrier is het"
+            " and has a sibling who also carries the variant) in the true positive"
+            " VCF exports."
         ),
         action="store_true",
     )

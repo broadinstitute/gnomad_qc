@@ -472,7 +472,7 @@ TRUE_POSITIVE_TYPES = (
     "sibling_singleton",
     "sibling_shared_rare",
 )
-"""Training sets that can make up a true positive VCF, in file-name order."""
+"""Training sets that can go into a true positive VCF, in the order used in its file name."""
 
 
 def get_true_positive_type(
@@ -486,8 +486,8 @@ def get_true_positive_type(
     :param transmitted_singletons: Whether to include transmitted singletons.
     :param sibling_singletons: Whether to include sibling singletons.
     :param sibling_shared_rare: Whether to include rare sibling-shared variants.
-    :return: Selected types from ``TRUE_POSITIVE_TYPES`` joined by ".", or None if
-        none are selected.
+    :return: Selected types from ``TRUE_POSITIVE_TYPES`` joined by ".", e.g.
+        "transmitted_singleton.sibling_shared_rare", or None if none are selected.
     """
     selected = [transmitted_singletons, sibling_singletons, sibling_shared_rare]
     parts = [t for t, keep in zip(TRUE_POSITIVE_TYPES, selected) if keep]

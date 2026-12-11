@@ -1075,8 +1075,9 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
     tp_args.add_argument(
         "--sibling-shared-rare",
         help=(
-            "Include rare sibling-shared variants (AC 3-9, every carrier het and"
-            " sharing with a sibling) as a training/calibration set."
+            "Include rare sibling-shared variants (AC 3-9, where every carrier is het"
+            " and has a sibling who also carries the variant) as a"
+            " training/calibration set."
         ),
         action="store_true",
     )

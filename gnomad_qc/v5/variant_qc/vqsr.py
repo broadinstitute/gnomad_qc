@@ -1261,8 +1261,8 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sibling-shared-rare",
         help=(
-            "Include rare sibling-shared variants (AC 3-9, every carrier het and"
-            " sharing with a sibling) in training."
+            "Include rare sibling-shared variants (AC 3-9, where every carrier is het"
+            " and has a sibling who also carries the variant) in training."
         ),
         action="store_true",
     )
