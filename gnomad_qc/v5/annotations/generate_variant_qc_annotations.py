@@ -10,7 +10,7 @@ from typing import Dict, List, Tuple
 import hail as hl
 from gnomad.resources.grch38.gnomad import GROUPS
 from gnomad.resources.grch38.reference_data import get_truth_ht
-from gnomad.sample_qc.relatedness import SIBLINGS
+from gnomad.sample_qc.relatedness import SIBLINGS, filter_to_consistent_sibling_pairs
 from gnomad.utils.annotations import (
     annotate_allele_info,
     get_lowqual_expr,
@@ -946,33 +946,6 @@ def validate_trio_stats(
             "Trio stats validation FAILED:\n  - " + "\n  - ".join(problems)
         )
     logger.info("Trio stats validation PASSED.")
-
-
-def filter_to_consistent_sibling_pairs(sib_ht: hl.Table) -> hl.Table:
-    """
-    Keep sibling pairs whose two samples have the same other siblings.
-
-    Full siblings share both parents, so in a real family every sibling is paired
-    with every other. A pair A-B is dropped if A has a sibling B lacks, or B has one
-    A lacks, since that pattern points to unreliable sibling calls.
-
-    .. note::
-
-        This also drops the sibling pairs of a duplicate/twin pair that has another
-        sibling: the duplicate/twin row is not a sibling pair, and twins can't be
-        told apart from duplicates.
-
-    :param sib_ht: Table of sibling pairs with sample IDs in ``i.s`` and ``j.s``.
-    :return: `sib_ht` filtered to pairs whose samples have the same other siblings.
-    """
-    pairs = sib_ht.key_by()
-    edges = pairs.select(s=pairs.i.s, sib=pairs.j.s).union(
-        pairs.select(s=pairs.j.s, sib=pairs.i.s)
-    )
-    sib_sets = edges.group_by("s").aggregate(sibs=hl.agg.collect_as_set(edges.sib))
-    i_sibs = sib_sets[sib_ht.i.s].sibs.remove(sib_ht.j.s)
-    j_sibs = sib_sets[sib_ht.j.s].sibs.remove(sib_ht.i.s)
-    return sib_ht.filter(i_sibs == j_sibs)
 
 
 def run_generate_sib_stats(
