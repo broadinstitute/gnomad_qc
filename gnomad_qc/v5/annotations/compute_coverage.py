@@ -69,6 +69,7 @@ Usage Examples::
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import re
@@ -128,6 +129,7 @@ from gnomad_qc.v5.annotations.batch_fanout import (
     qob_sizing_flags,
     relay_context,
     resolve_commit,
+    resolve_methods_commit,
     run_chunk_fanout,
     select_chunks_for_contig,
     spans_sex_chromosome,
@@ -330,6 +332,33 @@ def get_group_membership_ht(
     return ht.naive_coalesce(GROUP_MEMBERSHIP_N_PARTITIONS)
 
 
+def _group_membership_fingerprint(ht: hl.Table) -> str:
+    """
+    Return a digest of which samples are in which groups.
+
+    ``generate_frequency.py`` compares it with the one stamped on the AN tables. The
+    per-group sample counts cannot do that: a regenerated downsampling keeps every
+    group's size and changes its samples.
+
+    :param ht: Group-membership HT keyed by sample.
+    :return: SHA-256 hex digest.
+    """
+    members = ht.aggregate(
+        hl.agg.collect(
+            (
+                ht.key[0],
+                hl.enumerate(ht.group_membership)
+                .filter(lambda x: x[1])
+                .map(lambda x: x[0]),
+            )
+        )
+    )
+    digest = hashlib.sha256()
+    for s, groups in sorted(members):
+        digest.update(f"{s}:{','.join(map(str, groups))}\n".encode())
+    return digest.hexdigest()
+
+
 def _results_environment(
     environment: str, test: bool, override: Optional[str] = None
 ) -> str:
@@ -382,8 +411,9 @@ def _group_membership_ht_path(project: str, environment: str, test: bool) -> str
     Return the path of the group_membership HT this script writes and reads.
 
     It is kept apart (``_cells`` suffix) from the HT at the ``group_membership``
-    resource path, which ``generate_frequency.py`` reads: the AoU HT here is
-    cell-reduced, and the gnomAD HT holds only the consent-drop samples.
+    resource path: the AoU HT here is cell-reduced, and the gnomAD HT holds only the
+    consent-drop samples. ``generate_frequency.py`` reads this HT too, so its counts
+    use the same strata and samples as the AN.
 
     :param project: "aou" or "gnomad".
     :param environment: Compute environment.
@@ -394,7 +424,9 @@ def _group_membership_ht_path(project: str, environment: str, test: bool) -> str
     return apply_path_suffix(path, "cells")
 
 
-def _gnomad_v5_merged_path(environment: str, coverage_type: str, test: bool) -> str:
+def _gnomad_v5_merged_path(
+    environment: str, coverage_type: str, test: bool, suffix: Optional[str] = None
+) -> str:
     """
     Return the gnomAD v5 merged (consent-drop-subtracted) coverage/AN HT path.
 
@@ -404,13 +436,16 @@ def _gnomad_v5_merged_path(environment: str, coverage_type: str, test: bool) -> 
     :param environment: Compute environment.
     :param coverage_type: "coverage" or "allele_number".
     :param test: If True, append ``_test``.
+    :param suffix: Optional suffix appended after ``_test``, so tagged test runs
+        keep their own merged tables.
     :return: GCS path to the gnomAD v5 merged HT.
     """
     name = "coverage" if coverage_type == "coverage" else "an"
-    return (
+    path = (
         f"{qc_temp_prefix(environment=environment)}"
         f"gnomad_v5_genomes_{name}{'_test' if test else ''}.ht"
     )
+    return apply_path_suffix(path, suffix)
 
 
 def _log_name_for_run(
@@ -653,6 +688,9 @@ def compute_all_release_stats_per_ref_site(
         reducible_aggs={"AN"},
         entry_agg_group_membership=entry_agg_group_membership,
         sex_karyotype_field=(None if sex_karyotype_field is None else "sex_karyotype"),
+        # v4.1's AN used the het-ref AB reading of gnomad_methods before 0.9.1, so the
+        # subtraction must too.
+        legacy_het_ab=project == "gnomad",
     )
 
     def _cov_stats(
@@ -685,6 +723,16 @@ def compute_all_release_stats_per_ref_site(
     ht = ht.annotate_globals(
         coverage_stats_meta_sample_count=ht.strata_sample_count[cov_group_idx],
     )
+    # Records which group-membership HT these counts were built with.
+    if (
+        group_membership_ht is not None
+        and "group_membership_fingerprint" in group_membership_ht.globals
+    ):
+        ht = ht.annotate_globals(
+            group_membership_fingerprint=(
+                group_membership_ht.index_globals().group_membership_fingerprint
+            )
+        )
     if project == "gnomad":
         cov_stats_expr = _cov_stats(ht.coverage_stats[0])
         ht = ht.transmute(**cov_stats_expr)
@@ -1133,9 +1181,11 @@ def _load_project_vds(
         # Variant sites: the usual gnomAD adj cutoffs (GQ >= 20, DP >= 10 with
         # DP approximated as sum(LAD), AB >= 0.2 for het calls). No sex-ploidy
         # adjustment is needed before adj: the AoU v8 VDS already stores XY
-        # chrX/chrY non-PAR calls as haploid (verified 2026-09-10 on
-        # chrX:10.0-10.5Mb: every XY non-PAR call has ploidy 1 and there are no
-        # hets), so get_adj_expr already applies the haploid DP cutoff. Adjusting
+        # chrX/chrY non-PAR calls as haploid (verified 2026-12-07 on 18 windows
+        # across chrX and chrY, both PAR boundaries included: all 155M XY non-PAR
+        # calls are haploid, in every XY release sample), so get_adj_expr already
+        # applies the haploid DP cutoff. A diploid one would get the diploid DP
+        # cutoff here and the haploid one in generate_frequency.py. Adjusting
         # first was measured output-identical and ~12% more expensive on a chrX
         # chunk. The post-densify adjustment in compute_stats_per_ref_site is
         # still required: reference blocks densify as diploid hom-ref.
@@ -1811,9 +1861,12 @@ def _submit_orchestrator_batch(args: argparse.Namespace) -> None:
     :return: None.
     """
     commit = resolve_commit()
+    # Resolved here, where git exists, and forwarded so the orchestrator job and
+    # every relay it starts pull the same gnomad_methods commit.
+    methods_commit = resolve_methods_commit(args.methods_branch)
     setup_cmd, backend_kwargs, script = relay_context(
         commit,
-        args.methods_branch,
+        methods_commit,
         args.batch_billing_project,
         args.batch_remote_tmpdir,
         "compute_coverage.py",
@@ -1821,6 +1874,7 @@ def _submit_orchestrator_batch(args: argparse.Namespace) -> None:
         hail_version=HAIL_VERSION,
     )
     forwarded = [a for a in sys.argv[1:] if a != "--submit-orchestrator"]
+    forwarded += ["--methods-branch", methods_commit]
     command = f"export GNOMAD_QC_COMMIT={commit}\n{script} " + " ".join(
         shlex.quote(a) for a in forwarded
     )
@@ -1930,7 +1984,7 @@ def _orchestrate_coverage_batch(
     commit = resolve_commit()
     setup_cmd, backend_kwargs, script = relay_context(
         commit,
-        args.methods_branch,
+        resolve_methods_commit(args.methods_branch),
         args.batch_billing_project,
         args.batch_remote_tmpdir,
         "compute_coverage.py",
@@ -2021,7 +2075,7 @@ def _orchestrate_coverage_merge(
 
     setup_cmd, backend_kwargs, script = relay_context(
         resolve_commit(),
-        args.methods_branch,
+        resolve_methods_commit(args.methods_branch),
         args.batch_billing_project,
         args.batch_remote_tmpdir,
         "compute_coverage.py",
@@ -2129,6 +2183,7 @@ def main(args):
         log_name,
         environment,
         billing_project=getattr(args, "gcp_billing_project", None),
+        batch_billing_project=args.batch_billing_project,
         tmp_dir_days=args.tmp_dir_days,
         tmp_dir=f"{qc_temp_prefix(environment=environment, days=args.tmp_dir_days)}coverage_and_an_generation",
         experimental=args.experimental,
@@ -2313,6 +2368,14 @@ def main(args):
                 )
             # Already coalesced to GROUP_MEMBERSHIP_N_PARTITIONS in
             # get_group_membership_ht; writing materializes it for every consumer.
+            group_membership_ht = group_membership_ht.checkpoint(
+                new_temp_file("group_membership", "ht")
+            )
+            group_membership_ht = group_membership_ht.annotate_globals(
+                group_membership_fingerprint=_group_membership_fingerprint(
+                    group_membership_ht
+                )
+            )
             group_membership_ht.write(group_membership_ht_path, overwrite=overwrite)
 
         # --- COMPUTE (strict, single job): whole-VDS per-ref-site
@@ -2464,7 +2527,7 @@ def main(args):
         if args.merge_gnomad_coverage:
             logger.info("Building gnomAD v5 coverage HT (subtracting consent-drop)...")
             merged_gnomad_coverage_ht_path = _gnomad_v5_merged_path(
-                results_environment, "coverage", test
+                results_environment, "coverage", test, args.cov_and_an_output_suffix
             )
             check_resource_existence(
                 output_step_resources={
@@ -2512,7 +2575,10 @@ def main(args):
         if args.merge_gnomad_an:
             logger.info("Building gnomAD v5 AN HT (subtracting consent-drop)...")
             merged_gnomad_an_ht_path = _gnomad_v5_merged_path(
-                results_environment, "allele_number", test
+                results_environment,
+                "allele_number",
+                test,
+                args.cov_and_an_output_suffix,
             )
             check_resource_existence(
                 output_step_resources={
@@ -2554,7 +2620,7 @@ def main(args):
                 test=test, environment=results_environment
             )
             gnomad_coverage_ht_path = _gnomad_v5_merged_path(
-                results_environment, "coverage", test
+                results_environment, "coverage", test, args.cov_and_an_output_suffix
             )
             check_resource_existence(
                 input_step_resources={"gnomad_coverage_ht": [gnomad_coverage_ht_path]},
@@ -2586,7 +2652,10 @@ def main(args):
                 test=test, environment=results_environment
             )
             gnomad_an_ht_path = _gnomad_v5_merged_path(
-                results_environment, "allele_number", test
+                results_environment,
+                "allele_number",
+                test,
+                args.cov_and_an_output_suffix,
             )
             check_resource_existence(
                 input_step_resources={"gnomad_an_ht": [gnomad_an_ht_path]},
@@ -3057,7 +3126,10 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         "--methods-branch",
         type=str,
         default="main",
-        help="Branch/commit of gnomad_methods to clone in chunk containers.",
+        help=(
+            "Branch, tag or full commit hash of gnomad_methods for the chunk"
+            " containers, resolved to a commit once per run."
+        ),
     )
     fanout_group.add_argument(
         "--batch-image",
