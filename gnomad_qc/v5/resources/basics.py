@@ -8,7 +8,7 @@ import sys
 import tempfile
 from datetime import datetime
 from os import getenv
-from typing import Dict, List, Optional, Set, TextIO, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, TextIO, Tuple, Union
 
 import hail as hl
 from gnomad.resources.resource_utils import (
@@ -117,17 +117,19 @@ class _Tee:
         self._file = file
 
     def write(self, s: str) -> int:
+        """Write `s` to the stream and the log file."""
         self._stream.write(s)
         if not self._file.closed:
             self._file.write(s)
         return len(s)
 
     def flush(self) -> None:
+        """Flush the stream and the log file."""
         self._stream.flush()
         if not self._file.closed:
             self._file.flush()
 
-    def __getattr__(self, name: str):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self._stream, name)
 
 
@@ -163,6 +165,7 @@ def _save_output_at_exit(
     sys.stderr = _Tee(sys.stderr, f)
 
     def _upload() -> None:
+        """Close the local log file and copy it to `dest`."""
         f.close()
         # Copy in a fresh interpreter: thread pools (used by hailtop.fs) are
         # unavailable once this interpreter starts shutting down.
