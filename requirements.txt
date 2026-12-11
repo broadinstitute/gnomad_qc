@@ -5,6 +5,7 @@ networkx
 scikit-learn
 scipy
 hail
+ipython
 papermill
 bs4
 markdown
