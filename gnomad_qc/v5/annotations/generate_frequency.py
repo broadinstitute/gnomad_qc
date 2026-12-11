@@ -31,15 +31,21 @@ import logging
 from collections.abc import Callable
 
 import hail as hl
+from gnomad.resources.grch38.gnomad import GEN_ANC_GROUPS_TO_REMOVE_FOR_GRPMAX
 from gnomad.sample_qc.sex import adjust_sex_ploidy
 from gnomad.utils.annotations import (
     _read_reduction_globals,
     age_hists_expr,
     annotate_adj,
+    bi_allelic_site_inbreeding_expr,
     expand_strata_array_from_leaves,
+    faf_expr,
+    gen_anc_faf_max_expr,
+    grpmax_expr,
     merge_array_expressions,
     merge_histograms,
     qual_hist_expr,
+    set_xx_y_metrics_to_na_expr,
 )
 from gnomad.utils.filtering import filter_arrays_by_meta
 from gnomad.utils.release import make_freq_index_dict_from_meta
@@ -896,3 +902,156 @@ def select_final_dataset_fields(ht: hl.Table, dataset: str = "gnomad") -> hl.Tab
         "age_distribution",
         "aou_downsamplings",
     )
+
+
+def merge_gnomad_and_aou_frequencies(
+    gnomad_freq_ht: hl.Table, aou_freq_ht: hl.Table, an_ht: hl.Table
+) -> hl.Table:
+    """
+    Combine the gnomAD and AoU counts into one ``freq`` array.
+
+    The tables are outer-joined so a variant seen in only one dataset is kept. Counts
+    of the strata the two tables share are summed, and the AoU strata are kept again
+    as an ``aou`` subset (AoU downsamplings appear only there). Each dataset's AN is
+    counted the way its AC is: gnomAD's own per-variant AN where gnomAD has the
+    variant, and the all-sites AN for AoU and for a variant gnomAD lacks, as in the
+    v4.1 joint release. Histograms and the age distribution are summed too; a
+    histogram one dataset lacks takes the other's. Variants with raw AC 0 in both
+    datasets are dropped.
+
+    :param gnomad_freq_ht: gnomAD AC, AN, homozygote-count and histogram table.
+    :param aou_freq_ht: AoU AC, homozygote-count and histogram table.
+    :param an_ht: v5 all-sites AN release table, keyed by locus, built over the same
+        strata and samples.
+    :return: Merged table with ``freq``, ``histograms`` and the strata globals.
+    """
+    aou = aou_freq_ht.select(
+        aou_freq=aou_freq_ht.freq, aou_histograms=aou_freq_ht.histograms
+    ).select_globals()
+    ht = gnomad_freq_ht.join(aou, how="outer")
+    ag = aou_freq_ht.index_globals()
+    ht = ht.annotate_globals(
+        aou_freq_meta=ag.freq_meta,
+        aou_freq_meta_sample_count=ag.freq_meta_sample_count,
+        aou_age_distribution=ag.age_distribution,
+        aou_downsamplings=ag.downsamplings,
+    )
+    g = ht.index_globals()
+    has_gnomad = hl.is_defined(ht.freq)
+    merged_freq, merged_meta, counts = _merge_ac_homalt(
+        [ht.freq.map(lambda f: f.select("AC", "homozygote_count")), ht.aou_freq],
+        [g.freq_meta, g.aou_freq_meta],
+        [g.freq_meta_sample_count, g.aou_freq_meta_sample_count],
+    )
+    merged_meta = [dict(m) for m in merged_meta]
+    global_idx = [i for i, d in enumerate(merged_meta) if "downsampling" not in d]
+    aou_metas = [dict(m) for m in hl.eval(aou_freq_ht.freq_meta)]
+    freq_meta = [merged_meta[i] for i in global_idx] + [
+        {**d, "subset": "aou"} for d in aou_metas
+    ]
+    sample_counts = hl.eval(
+        hl.array([counts[i] for i in global_idx]).extend(g.aou_freq_meta_sample_count)
+    )
+    an_meta, an_counts = hl.eval((an_ht.strata_meta, an_ht.strata_sample_count))
+    an_meta = [dict(m) for m in an_meta]
+    no_an = [m for m in freq_meta if m not in an_meta]
+    if no_an:
+        raise ValueError(f"Strata missing from the all-sites AN table: {no_an}")
+    an_idx = [an_meta.index(m) for m in freq_meta]
+    if sample_counts != [an_counts[i] for i in an_idx]:
+        raise ValueError(
+            "Freq and all-sites AN strata sample counts differ, so AC and AN were"
+            " computed over different samples."
+        )
+
+    # A dataset with no row at a variant has no carriers there.
+    no_aou_row = hl.range(len(aou_metas)).map(
+        lambda _: hl.struct(AC=0, homozygote_count=0)
+    )
+    ac_hom = hl.array([merged_freq[i] for i in global_idx]).extend(
+        hl.or_else(ht.aou_freq, no_aou_row)
+    )
+    an = an_ht[ht.locus].AN
+    gnomad_metas = [dict(m) for m in hl.eval(gnomad_freq_ht.freq_meta)]
+
+    def _joint_an(j):
+        meta = freq_meta[j]
+        aou_an = (
+            hl.int32(an[an_meta.index({**meta, "subset": "aou"})])
+            if meta in aou_metas
+            else 0
+        )
+        # Read from gnomAD's own row: an expression shared across these branches
+        # would be recomputed in each one.
+        gnomad_an = (
+            hl.or_else(ht.freq[gnomad_metas.index(meta)].AN, 0)
+            if meta in gnomad_metas
+            else 0
+        )
+        return hl.if_else(has_gnomad, gnomad_an + aou_an, hl.int32(an[an_idx[j]]))
+
+    n_joint = len(global_idx)
+    an_expr = hl.array([_joint_an(j) for j in range(n_joint)]).extend(
+        hl.literal(an_idx[n_joint:]).map(lambda i: hl.int32(an[i]))
+    )
+    # select, so the per-dataset fields are not carried into the merge's checkpoint.
+    ht = ht.select(
+        freq=hl.zip(ac_hom, an_expr).map(
+            lambda x: hl.struct(
+                AC=x[0].AC,
+                AF=hl.or_missing(x[1] > 0, x[0].AC / x[1]),
+                AN=x[1],
+                homozygote_count=x[0].homozygote_count,
+            )
+        ),
+        histograms=hl.struct(
+            qual_hists=_merge_hist_struct(
+                ht.histograms.qual_hists, ht.aou_histograms.qual_hists
+            ),
+            age_hists=_merge_hist_struct(
+                ht.histograms.age_hists, ht.aou_histograms.age_hists
+            ),
+        ),
+    )
+    # Variants left with no raw carrier in either dataset (dead alleles, or carried
+    # only by the withdrawn samples) are dropped, as v4's release filtered raw AC > 0.
+    ht = ht.filter(ht.freq[freq_meta.index({"group": "raw"})].AC > 0)
+    ht = ht.annotate_globals(
+        freq_meta=freq_meta,
+        freq_meta_sample_count=sample_counts,
+        age_distribution=merge_histograms(
+            [g.age_distribution, g.aou_age_distribution], operation="sum"
+        ),
+    )
+    # As in v3 and v4, XX strata have no call stats on chrY.
+    freq_index_dict = hl.literal(make_freq_index_dict_from_meta(hl.literal(freq_meta)))
+    return ht.annotate(
+        freq=set_xx_y_metrics_to_na_expr(ht, freq_index_dict_expr=freq_index_dict)
+    )
+
+
+def calculate_faf_and_grpmax_annotations(ht: hl.Table) -> hl.Table:
+    """
+    Add FAF, grpmax and fafmax, overall and for the AoU subset, and inbreeding_coeff.
+
+    :param ht: Merged frequency table.
+    :return: Table with ``faf``, ``grpmax``, ``fafmax``, ``inbreeding_coeff`` and
+        the ``faf_meta`` global.
+    """
+    freq_meta = ht.index_globals().freq_meta
+    excluded = GEN_ANC_GROUPS_TO_REMOVE_FOR_GRPMAX["v5"]
+    faf_exprs, faf_meta_exprs, grpmax_exprs, fafmax_exprs = [], [], {}, {}
+    for dataset, subset in (("gnomad", None), ("aou", "aou")):
+        faf, faf_meta = faf_expr(ht.freq, freq_meta, ht.locus, excluded, subset=subset)
+        grpmax_exprs[dataset] = grpmax_expr(ht.freq, freq_meta, excluded, subset=subset)
+        fafmax_exprs[dataset] = gen_anc_faf_max_expr(faf, faf_meta, subset=subset)
+        faf_exprs.append(faf)
+        faf_meta_exprs.append(faf_meta)
+    ht = ht.annotate(
+        faf=hl.flatten(faf_exprs),
+        grpmax=hl.struct(**grpmax_exprs),
+        fafmax=hl.struct(**fafmax_exprs),
+        # freq[1] is raw: the merge keeps v4's order, adj then raw.
+        inbreeding_coeff=bi_allelic_site_inbreeding_expr(callstats_expr=ht.freq[1]),
+    )
+    return ht.annotate_globals(faf_meta=hl.flatten(faf_meta_exprs))
