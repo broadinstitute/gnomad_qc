@@ -27,8 +27,11 @@ Examples::
     generate_frequency.py --merge-datasets
 """
 
+import argparse
 import logging
 from collections.abc import Callable
+from functools import partial
+from typing import Any
 
 import hail as hl
 from gnomad.resources.grch38.gnomad import GEN_ANC_GROUPS_TO_REMOVE_FOR_GRPMAX
@@ -57,14 +60,49 @@ from gnomad_qc.v3.utils import hom_alt_depletion_fix
 from gnomad_qc.v4.resources.release import release_sites
 from gnomad_qc.v5.annotations.annotation_utils import annotate_adj_no_dp
 from gnomad_qc.v5.annotations.batch_fanout import (
+    RelayJobSpec,
     apply_path_suffix,
+    check_resume_commits,
+    chunk_intervals_hash,
+    chunk_intervals_path,
+    chunk_path,
+    chunk_read_intervals,
+    combine_suffix,
+    fold_chunk_layout,
+    group_path,
+    list_present_chunk_indices,
+    load_chunk_layout,
+    orchestrate_tree_merge,
     parse_region_interval,
+    qob_sizing_flags,
+    relay_context,
+    resolve_commit,
+    resolve_methods_commit,
+    run_chunk_fanout,
+    select_chunks_for_contig,
     spans_sex_chromosome,
     split_intervals,
+    submit_relay_batch,
+    test_region_hash,
+    union_and_write_hts,
 )
-from gnomad_qc.v5.resources.annotations import coverage_and_an_path, group_membership
-from gnomad_qc.v5.resources.basics import get_aou_vds, get_gnomad_v5_genomes_vds
+from gnomad_qc.v5.resources.annotations import (
+    coverage_and_an_path,
+    get_ac_homalt_and_hists,
+    get_freq,
+    group_membership,
+)
+from gnomad_qc.v5.resources.basics import (
+    _BATCH_RESOURCE_PARAMS,
+    _get_batch_resource_kwargs,
+    _init_hail,
+    get_aou_vds,
+    get_gnomad_v5_genomes_vds,
+    get_logging_path,
+    qc_temp_prefix,
+)
 from gnomad_qc.v5.resources.meta import meta
+from gnomad_qc.v5.resources.release import release_coverage_path
 
 logging.basicConfig(
     format="%(levelname)s (%(name)s %(lineno)s): %(message)s",
@@ -72,6 +110,11 @@ logging.basicConfig(
     force=True,
 )
 logger = logging.getLogger("v5_frequency")
+
+# The fan-out jobs run the Hail version in this image.
+DEFAULT_BATCH_IMAGE = (
+    "us-central1-docker.pkg.dev/broad-mpg-gnomad/images/v5_freq_batch:0.2.140"
+)
 AGE_HIST_BINS = (30, 80, 10)
 # Dropped from both datasets: gq_hist_all is built per site by compute_coverage.py.
 ALL_SAMPLE_QUAL_HISTS = ("gq_hist_all", "dp_hist_all")
@@ -1055,3 +1098,982 @@ def calculate_faf_and_grpmax_annotations(ht: hl.Table) -> hl.Table:
         inbreeding_coeff=bi_allelic_site_inbreeding_expr(callstats_expr=ht.freq[1]),
     )
     return ht.annotate_globals(faf_meta=hl.flatten(faf_meta_exprs))
+
+
+# ---------------------------------------------------------------------------
+# Hail Batch relay fan-out for AoU
+#
+# The relay machinery is batch_fanout.py, shared with compute_coverage.py; only
+# freq policy lives here.
+# ---------------------------------------------------------------------------
+
+
+def _load_chunk_layout(
+    an_environment: str, test: bool, n_chunks: int | None
+) -> tuple[dict[str, Any], str]:
+    """
+    Load the layout coverage wrote beside the AN table, folded by ``--n-chunks``.
+
+    Every orchestrator and worker must pass the same ``n_chunks`` so they agree on
+    the chunk indices and the layout hash.
+
+    :param an_environment: Environment (bucket) the AN table lives in.
+    :param test: Read the test-scoped path.
+    :param n_chunks: ``--n-chunks`` fold target.
+    :return: ``(layout, layout hash)``.
+    """
+    path = chunk_intervals_path(
+        coverage_and_an_path(test=test, environment=an_environment).path
+    )
+    data = fold_chunk_layout(load_chunk_layout(path), n_chunks)
+    logger.info("Using chunk layout %s (%d freq chunks).", path, len(data["chunks"]))
+    return data, chunk_intervals_hash(data)
+
+
+def _chunk_scope(args: argparse.Namespace) -> tuple[list[int], int, str]:
+    """
+    Return the chunks this run covers: eligible indices, total count and layout hash.
+
+    Shared by the fan-out and the merge so they can never disagree on which chunks
+    exist.
+
+    :param args: Parsed CLI args.
+    :return: ``(eligible indices, total chunks, layout hash)``.
+    """
+    if args.test_region:
+        return [0], 1, test_region_hash(args.test_region)
+    data, intervals_hash = _load_chunk_layout(
+        args.an_environment, args.test, args.n_chunks
+    )
+    contigs = [c["contig"] for c in data["chunks"]]
+    return select_chunks_for_contig(contigs, args.chrom), len(contigs), intervals_hash
+
+
+def _relay_flags(args: argparse.Namespace, chunk: bool) -> str:
+    """
+    Return the flags every relay gets; chunk relays also get the read flags.
+
+    :param args: Parsed CLI args.
+    :param chunk: Include the chunk-only flags.
+    :return: Space-joined flag string.
+    """
+    flags = [
+        "--environment batch",
+        f"--an-environment {args.an_environment}",
+        f"--billing-project {args.billing_project}",
+        f"--tmp-dir-days {args.tmp_dir_days}",
+    ]
+    flags += qob_sizing_flags(args)
+    valued = [("app_name", "--app-name"), ("n_chunks", "--n-chunks")]
+    if chunk:
+        valued += [("read_subintervals", "--read-subintervals")]
+    for attr, flag in valued:
+        value = getattr(args, attr)
+        if value is not None and value != "":
+            flags.append(f"{flag} {value}")
+    if chunk:
+        if args.test_region:
+            flags.append(f"--test-region {' '.join(args.test_region)}")
+        if args.test_vds:
+            flags.append("--test-vds")
+        if args.test:
+            flags.append("--test")
+    return " ".join(flags)
+
+
+def _relay_context(
+    args: argparse.Namespace,
+) -> tuple[
+    tuple[str, str], str, str, Callable[[str, list[RelayJobSpec], str], int | None]
+]:
+    """
+    Return the commits, setup command, script and submitter every relay shares.
+
+    The Hail version comes from the image, so no pin is passed.
+
+    :param args: Parsed CLI args.
+    :return: ``(commits, setup_cmd, script, submit)``. ``commits`` is the gnomad_qc
+        and gnomad_methods commit the relays run. ``submit`` takes a batch name, job
+        specs and a log label, and honors ``--batch-dry-run``.
+    """
+    commits = (resolve_commit(), resolve_methods_commit(args.methods_branch))
+    setup_cmd, backend_kwargs, script = relay_context(
+        *commits,
+        args.billing_project,
+        args.batch_remote_tmpdir,
+        "generate_frequency.py",
+    )
+    submit = partial(
+        submit_relay_batch, args.batch_image, backend_kwargs, dry_run=args.batch_dry_run
+    )
+    return commits, setup_cmd, script, submit
+
+
+def _orchestrate_freq_fanout(args: argparse.Namespace, ht_path: str) -> None:
+    """
+    Fan the AoU freq run out as one relay job per chunk.
+
+    :param args: Parsed CLI args.
+    :param ht_path: Final AoU freq HT path the chunks are namespaced under.
+    :return: None.
+    """
+    eligible, n_total, intervals_hash = _chunk_scope(args)
+    commits, setup_cmd, script, submit = _relay_context(args)
+    if not args.batch_dry_run:
+        check_resume_commits(
+            ht_path,
+            intervals_hash,
+            dict(zip(("gnomad_qc", "gnomad_methods"), commits)),
+            args.overwrite,
+        )
+    common = _relay_flags(args, chunk=True)
+    scope = "region" if args.test_region else f"{len(eligible)}of{n_total}c"
+
+    def make_job(i: int) -> RelayJobSpec:
+        return RelayJobSpec(
+            name=f"freq_chunk_{i:06d}",
+            cpu=args.chunk_cpu,
+            memory=args.chunk_memory,
+            storage=args.chunk_storage,
+            attempts=1,
+            command=(
+                f"{setup_cmd}{script} --run-chunk --chunk-index {i}"
+                f" --chunk-output {chunk_path(ht_path, i, intervals_hash)}"
+                f" --code-commits {' '.join(commits)} {common}"
+            ),
+        )
+
+    missing = run_chunk_fanout(
+        ht_path,
+        intervals_hash,
+        eligible,
+        make_job=make_job,
+        submit=submit,
+        batch_base=combine_suffix(
+            f"v5_freq_aou_chunk_{scope}_{intervals_hash[:8]}",
+            args.aou_freq_ht_suffix,
+            args.chrom,
+        ),
+        wave_size=args.wave_size,
+        commit=commits[0],
+        app_name=args.app_name,
+        overwrite=args.overwrite,
+        dry_run=args.batch_dry_run,
+        retry_passes=args.fanout_retry_passes,
+    )
+    if missing:
+        raise SystemExit(
+            f"{len(missing)} chunk(s) still missing after the fan-out (first:"
+            f" {missing[:5]}); rerun --use-batch-fanout to retry them."
+        )
+
+
+def _run_freq_chunk(args: argparse.Namespace) -> None:
+    """
+    Compute and write one chunk's AoU freq HT, inside a relay under a nested QoB driver.
+
+    The read intervals come from the layout JSON or the region strings, so the
+    worker never opens the VDS to find them.
+
+    :param args: Parsed CLI args (``chunk_index``, ``chunk_output``).
+    :return: None.
+    """
+    _initialize_hail(args)
+    if args.test_region:
+        intervals_hash = test_region_hash(args.test_region)
+        sub_intervals = _region_read_intervals(args.test_region, args.read_subintervals)
+    else:
+        data, intervals_hash = _load_chunk_layout(
+            args.an_environment, args.test, args.n_chunks
+        )
+        sub_intervals = chunk_read_intervals(data, args.chunk_index)
+    logger.info("Chunk %d: %d read intervals.", args.chunk_index, len(sub_intervals))
+    ht = process_aou_dataset(
+        environment=args.environment,
+        test=args.test,
+        test_vds=args.test_vds,
+        read_intervals=sub_intervals,
+    )
+    # The merge refuses chunks whose code commits differ.
+    ht = ht.annotate_globals(
+        freq_chunk_intervals_hash=intervals_hash,
+        freq_chunk_code=hl.struct(
+            gnomad_qc=args.code_commits[0], gnomad_methods=args.code_commits[1]
+        ),
+    )
+    # The orchestrator dispatches only chunks that are missing or being overwritten.
+    ht.write(args.chunk_output, overwrite=True)
+    logger.info("Wrote chunk %d to %s", args.chunk_index, args.chunk_output)
+
+
+def _orchestrate_freq_merge(args: argparse.Namespace, ht_path: str) -> None:
+    """
+    Union the chunk HTs into the final AoU freq HT with a tree of relay merge jobs.
+
+    :param args: Parsed CLI args.
+    :param ht_path: Final AoU freq HT path.
+    :return: None.
+    """
+    eligible, _n_total, intervals_hash = _chunk_scope(args)
+    present = list_present_chunk_indices(ht_path, intervals_hash)
+    missing = [i for i in eligible if i not in present]
+    if missing:
+        raise FileNotFoundError(
+            f"{len(missing)} of {len(eligible)} chunks are missing (first:"
+            f" {missing[:5]}); rerun --use-batch-fanout first."
+        )
+    _commits, setup_cmd, script, submit = _relay_context(args)
+    gs = args.merge_group_size
+    orchestrate_tree_merge(
+        inputs=[chunk_path(ht_path, i, intervals_hash) for i in eligible],
+        final_output_path=ht_path,
+        group_path_fn=lambda level, idx: group_path(
+            ht_path, level, idx, f"gs{gs}", intervals_hash
+        ),
+        merge_group_size=gs,
+        overwrite=args.overwrite,
+        final_coalesce_to=args.n_partitions,
+        batch_prefix=combine_suffix(
+            "v5_freq_merge", args.aou_freq_ht_suffix, args.chrom
+        ),
+        job_prefix="freq_merge",
+        setup_cmd=setup_cmd,
+        script=script,
+        common_flags=_relay_flags(args, chunk=False),
+        merge_cpu=args.merge_cpu,
+        merge_memory=args.merge_memory,
+        merge_storage=args.merge_storage,
+        final_merge_storage=args.final_merge_storage,
+        submit=submit,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Entry points
+# ---------------------------------------------------------------------------
+
+
+def _initialize_hail(args: argparse.Namespace) -> None:
+    """
+    Start Hail the same way for every role that runs Hail in-process.
+
+    A script-specific tmp directory keeps freq and coverage temp files apart.
+
+    :param args: Parsed CLI args.
+    :return: None.
+    """
+    tmp = qc_temp_prefix(environment=args.environment, days=args.tmp_dir_days)
+    _init_hail(
+        "v5_frequency_generation",
+        args.environment,
+        batch_billing_project=args.billing_project,
+        tmp_dir_days=args.tmp_dir_days,
+        tmp_dir=f"{tmp}frequency_generation",
+        **_get_batch_resource_kwargs(args),
+    )
+
+
+def main(args):
+    """Generate v5 frequency data."""
+    args.an_environment = args.an_environment or (
+        args.environment if args.test else "dataproc"
+    )
+    if args.environment == "batch" and args.app_name is None:
+        steps = [
+            s
+            for s, on in (
+                ("gnomad", args.process_gnomad),
+                (
+                    "aou",
+                    args.process_aou or args.use_batch_fanout or args.merge_freq_chunks,
+                ),
+                ("merge", args.merge_datasets),
+            )
+            if on
+        ]
+        args.app_name = f"v5_freq_{'_'.join(steps)}" if steps else None
+
+    if args.run_chunk:
+        _run_freq_chunk(args)
+        return
+    if args.run_merge:
+        _initialize_hail(args)
+        union_and_write_hts(
+            args.merge_inputs,
+            args.merge_output,
+            args.merge_coalesce_to,
+            same_globals=["freq_chunk_code", "freq_chunk_intervals_hash"],
+        )
+        return
+
+    aou_out_suffix = combine_suffix(
+        args.aou_freq_ht_suffix, args.chrom, args.freq_output_suffix
+    )
+    gnomad_out_suffix = combine_suffix(
+        args.gnomad_freq_ht_suffix, args.chrom, args.freq_output_suffix
+    )
+    freq_kwargs = {"test": args.test, "environment": args.environment}
+    aou_freq = get_ac_homalt_and_hists(
+        data_set="aou", suffix=aou_out_suffix, **freq_kwargs
+    )
+
+    # Orchestrators submit relays and never start Hail here.
+    if args.use_batch_fanout or args.merge_freq_chunks:
+        if args.use_batch_fanout:
+            # Not gated on the final HT: the fan-out never writes it, and a rerun
+            # after a merge must stay possible.
+            _orchestrate_freq_fanout(args, aou_freq.path)
+            return
+        check_resource_existence(
+            output_step_resources={"merge-freq-chunks": [aou_freq]},
+            overwrite=args.overwrite,
+        )
+        _orchestrate_freq_merge(args, aou_freq.path)
+        return
+
+    _initialize_hail(args)
+    try:
+        if args.assemble_chrom_freq:
+            data_set = args.assemble_data_set
+            base_suffix = (
+                args.aou_freq_ht_suffix
+                if data_set == "aou"
+                else args.gnomad_freq_ht_suffix
+            )
+            canonical = get_ac_homalt_and_hists(
+                data_set=data_set, suffix=base_suffix, **freq_kwargs
+            )
+            # The contigs coverage ran, which its own assemble step also uses.
+            layout, _ = _load_chunk_layout(args.an_environment, args.test, None)
+            layout_contigs = sorted({c["contig"] for c in layout["chunks"]})
+            contigs = args.contigs or layout_contigs
+            left_out = [c for c in layout_contigs if c not in contigs]
+            if left_out:
+                logger.warning(
+                    "--contigs leaves out %s; the assembled HT will have no rows there.",
+                    left_out,
+                )
+            per_contig = [
+                get_ac_homalt_and_hists(
+                    data_set=data_set,
+                    suffix=combine_suffix(base_suffix, c),
+                    **freq_kwargs,
+                )
+                for c in contigs
+            ]
+            check_resource_existence(
+                input_step_resources={"per-contig-freq": per_contig},
+                output_step_resources={"assemble-chrom-freq": [canonical]},
+                overwrite=args.overwrite,
+            )
+            # Fan-out tables record the code they ran; compare it when they do.
+            same_globals = (
+                ["freq_chunk_code"]
+                if "freq_chunk_code" in per_contig[0].ht().globals
+                else None
+            )
+            union_and_write_hts(
+                [p.path for p in per_contig],
+                canonical.path,
+                args.n_partitions,
+                same_globals=same_globals,
+            )
+
+        if args.process_gnomad:
+            gnomad_freq = get_ac_homalt_and_hists(
+                data_set="gnomad", suffix=gnomad_out_suffix, **freq_kwargs
+            )
+            check_resource_existence(
+                output_step_resources={"process-gnomad": [gnomad_freq]},
+                overwrite=args.overwrite,
+            )
+            logger.info("Generating gnomAD frequencies...")
+            ht = process_gnomad_dataset(
+                environment=args.environment,
+                an_environment=args.an_environment,
+                test=args.test,
+                test_vds=args.test_vds,
+                test_partitions=args.test_partitions,
+                chrom=args.chrom,
+            )
+            ht.write(gnomad_freq.path, overwrite=args.overwrite)
+            ht = gnomad_freq.ht()
+            n_neg, n_an_zeroed, n_an_below_ac = ht.aggregate(
+                (
+                    hl.agg.sum(ht.n_negative_set_to_zero),
+                    hl.agg.sum(ht.n_an_set_to_zero),
+                    hl.agg.sum(ht.n_an_below_ac),
+                )
+            )
+            if n_an_zeroed:
+                logger.warning(
+                    "%d variant strata had a withdrawn AN above v4's; set to 0.",
+                    n_an_zeroed,
+                )
+            if n_an_below_ac:
+                logger.warning(
+                    "%d variant strata have AN below AC after the subtraction.",
+                    n_an_below_ac,
+                )
+            if n_neg > args.max_negative_set_to_zero:
+                raise ValueError(
+                    f"{n_neg} variant strata had withdrawn counts above v4's and were"
+                    f" set to 0, more than --max-negative-set-to-zero"
+                    f" ({args.max_negative_set_to_zero}); check the strata and"
+                    f" samples before using {gnomad_freq.path}."
+                )
+            if n_neg:
+                logger.warning(
+                    "%d variant strata had withdrawn counts above v4's and were set"
+                    " to 0.",
+                    n_neg,
+                )
+
+        if args.process_aou:
+            check_resource_existence(
+                output_step_resources={"process-aou": [aou_freq]},
+                overwrite=args.overwrite,
+            )
+            logger.info("Generating AoU frequencies...")
+            ht = process_aou_dataset(
+                environment=args.environment,
+                test=args.test,
+                test_vds=args.test_vds,
+                test_partitions=args.test_partitions,
+                chrom=args.chrom,
+                read_intervals=_region_read_intervals(
+                    args.test_region, args.read_subintervals
+                ),
+            )
+            ht.write(aou_freq.path, overwrite=args.overwrite)
+
+        if args.merge_datasets:
+            merged = get_freq(
+                data_set="merged", suffix=args.freq_output_suffix, **freq_kwargs
+            )
+            check_resource_existence(
+                output_step_resources={"merge-datasets": [merged]},
+                overwrite=args.overwrite,
+            )
+            gnomad_freq = get_ac_homalt_and_hists(
+                data_set="gnomad", suffix=args.gnomad_freq_ht_suffix, **freq_kwargs
+            )
+            aou_freq = get_ac_homalt_and_hists(
+                data_set="aou", suffix=args.aou_freq_ht_suffix, **freq_kwargs
+            )
+            an_path = release_coverage_path(
+                test=args.test,
+                coverage_type="allele_number",
+                environment=args.an_environment,
+            )
+            aou_an = coverage_and_an_path(
+                test=args.test, environment=args.an_environment
+            )
+            check_resource_existence(
+                input_step_resources={
+                    "process-gnomad": [gnomad_freq],
+                    "process-aou": [aou_freq],
+                    "export-an-release-files": [an_path],
+                    "compute_coverage.py for AoU": [aou_an],
+                }
+            )
+            _check_same_group_membership(aou_freq.ht(), aou_an.ht(), "AoU")
+            logger.info("Merging gnomAD and AoU frequencies...")
+            ht = merge_gnomad_and_aou_frequencies(
+                gnomad_freq.ht(), aou_freq.ht(), hl.read_table(an_path)
+            )
+            ht = ht.checkpoint(new_temp_file("merged_freq", "ht"))
+            n_no_an, n_ac_above_an = ht.aggregate(
+                (
+                    hl.agg.count_where(hl.is_missing(ht.freq[0].AN)),
+                    hl.agg.count_where(hl.any(ht.freq.map(lambda f: f.AC > f.AN))),
+                )
+            )
+            if n_ac_above_an:
+                raise ValueError(
+                    f"{n_ac_above_an} merged variants have AC above AN in at least one"
+                    " stratum, so AC and AN were counted over different genotypes."
+                )
+            if n_no_an:
+                logger.warning(
+                    "%d merged variants have no all-sites AN at their locus; their AN"
+                    " and AF are missing.",
+                    n_no_an,
+                )
+            logger.info("Computing FAF, grpmax and inbreeding coefficient...")
+            ht = calculate_faf_and_grpmax_annotations(ht)
+            ht = select_final_dataset_fields(ht, dataset="merged")
+            logger.info("Writing final frequency Table...")
+            ht.write(merged.path, overwrite=args.overwrite)
+    finally:
+        # On the batch backend the driver's log lives in Batch, not locally.
+        if args.environment != "batch":
+            hl.copy_log(
+                get_logging_path(
+                    "v5_frequency_run",
+                    environment=args.environment,
+                    tmp_dir_days=args.tmp_dir_days,
+                )
+            )
+
+
+def get_script_argument_parser() -> argparse.ArgumentParser:
+    """Get script argument parser."""
+    parser = argparse.ArgumentParser(
+        description="Generate frequency data for gnomAD v5."
+    )
+    parser.add_argument(
+        "--overwrite", help="Overwrite existing Hail Tables.", action="store_true"
+    )
+    parser.add_argument(
+        "--aou-freq-ht-suffix",
+        default=None,
+        help=(
+            "Tag for the AoU freq HT so an experimental run does not overwrite the"
+            " default; applied to the write and to the read in --merge-datasets."
+        ),
+    )
+    parser.add_argument(
+        "--gnomad-freq-ht-suffix",
+        default=None,
+        help=(
+            "Tag for the gnomAD freq HT so an experimental run does not overwrite the"
+            " default; applied to the write and to the read in --merge-datasets."
+        ),
+    )
+    parser.add_argument(
+        "--freq-output-suffix",
+        default=None,
+        help=(
+            "Tag the HT this run writes without changing any input it reads, so a"
+            " trial output never feeds --merge-datasets."
+        ),
+    )
+
+    steps = parser.add_argument_group("processing steps")
+    steps.add_argument(
+        "--process-gnomad",
+        action="store_true",
+        help="gnomAD v5 frequencies: v4 minus the samples that withdrew consent.",
+    )
+    steps.add_argument(
+        "--max-negative-set-to-zero",
+        type=int,
+        default=1000,
+        help=(
+            "Fail --process-gnomad after its write if more variant strata than this"
+            " went negative and were set to 0. A few are expected where v4 never"
+            " counted a withdrawn genotype; many point to a strata or sample"
+            " mismatch. Default 1000."
+        ),
+    )
+    steps.add_argument(
+        "--process-aou",
+        action="store_true",
+        help=(
+            "AoU as one job: AC, homozygote counts and histograms from the VDS variant"
+            " data. Use --use-batch-fanout for the genome."
+        ),
+    )
+    steps.add_argument(
+        "--use-batch-fanout",
+        action="store_true",
+        help=(
+            "Run the AoU frequencies as one Batch job per coverage chunk so a single"
+            " crash does not lose the run; combine the chunk HTs with"
+            " --merge-freq-chunks. Rerunning resumes from the chunks that are missing,"
+            " and must use the same gnomad_qc and gnomad_methods commits."
+        ),
+    )
+    steps.add_argument(
+        "--merge-freq-chunks",
+        action="store_true",
+        help="Union the fan-out's chunk HTs into the final AoU freq HT.",
+    )
+    steps.add_argument(
+        "--merge-datasets",
+        action="store_true",
+        help=(
+            "Combine the gnomAD and AoU tables and add FAF, grpmax and inbreeding."
+            " gnomAD keeps its own AN; AoU's AN, and the AN of variants gnomAD lacks,"
+            " comes from the compute_coverage all-sites AN release."
+        ),
+    )
+    steps.add_argument(
+        "--chrom",
+        default=None,
+        help=(
+            "Run one contig at a time so a failure costs only that contig; each contig"
+            " writes its own HT, joined later with --assemble-chrom-freq."
+        ),
+    )
+    steps.add_argument(
+        "--assemble-chrom-freq",
+        action="store_true",
+        help="Union the per-contig HTs of --assemble-data-set into the canonical HT.",
+    )
+    steps.add_argument(
+        "--assemble-data-set",
+        choices=["aou", "gnomad"],
+        default="aou",
+        help="Data set whose per-contig HTs --assemble-chrom-freq unions. Default aou.",
+    )
+    steps.add_argument(
+        "--contigs",
+        nargs="+",
+        default=None,
+        help=(
+            "Contigs to union with --assemble-chrom-freq. Default: every contig in"
+            " the chunk layout."
+        ),
+    )
+
+    test_group = parser.add_argument_group("testing options")
+    test_group.add_argument(
+        "--test-vds",
+        action="store_true",
+        help="Read the test VDS instead of the full one and turn on test paths.",
+    )
+    test_group.add_argument(
+        "--test-partitions",
+        type=int,
+        default=None,
+        help="Run on the first N VDS partitions and turn on test paths.",
+    )
+    test_group.add_argument(
+        "--test-region",
+        nargs="+",
+        default=None,
+        help=(
+            "Restrict the AoU run to these intervals (chr:start-end, half-open like"
+            " compute_coverage --test-region). Turns on test paths."
+        ),
+    )
+    test_group.add_argument(
+        "--read-subintervals",
+        type=int,
+        default=48,
+        help=(
+            "Split each --test-region into this many read intervals so the aggregation"
+            " runs in parallel instead of in one partition. Default 48; 1 disables."
+        ),
+    )
+    test_group.add_argument(
+        "--test",
+        action="store_true",
+        help=(
+            "Use the test paths. A single --process-aou or --process-gnomad job must"
+            " also limit what it reads (see the other test options)."
+        ),
+    )
+
+    env_group = parser.add_argument_group("environment configuration")
+    env_group.add_argument(
+        "--environment",
+        choices=["rwb", "batch"],
+        default="batch",
+        help="Environment to run in.",
+    )
+    env_group.add_argument(
+        "--an-environment",
+        choices=["rwb", "batch", "dataproc"],
+        default=None,
+        help=(
+            "Bucket the AN tables and the chunk layout are read from. Default:"
+            " dataproc, where prod compute_coverage writes them, or --environment"
+            " with --test. The group-membership HTs are read from --environment."
+        ),
+    )
+    env_group.add_argument(
+        "--n-chunks",
+        type=int,
+        default=None,
+        help=(
+            "Fold neighbouring coverage chunks into about this many freq jobs to cut"
+            " per-job overhead; results are unchanged. --merge-freq-chunks needs the"
+            " same value to find the chunks. Default: one job per coverage chunk."
+        ),
+    )
+    env_group.add_argument(
+        "--tmp-dir-days",
+        type=int,
+        default=4,
+        help="Temp directory retention in days. Default 4.",
+    )
+    env_group.add_argument(
+        "--billing-project",
+        default="gnomad-production",
+        help="Hail Batch billing project for the QoB driver and every relay job.",
+    )
+
+    batch_group = parser.add_argument_group(
+        "batch configuration", "QoB sizing for this process (--environment batch only)."
+    )
+    batch_group.add_argument(
+        "--app-name",
+        default=None,
+        help="Hail Batch name. Default: derived from the steps being run.",
+    )
+    batch_group.add_argument(
+        "--driver-cores", type=int, default=None, help="QoB driver cores."
+    )
+    batch_group.add_argument(
+        "--driver-memory", default=None, help="QoB driver memory class, e.g. highmem."
+    )
+    batch_group.add_argument(
+        "--worker-cores",
+        default=None,
+        help="Cores per QoB worker; Hail Batch accepts 1, 2, 4 or 8 for JVM jobs.",
+    )
+    batch_group.add_argument(
+        "--worker-memory", default=None, help="QoB worker memory class, e.g. highmem."
+    )
+
+    fanout = parser.add_argument_group(
+        "batch fan-out configuration",
+        "Relay settings for --use-batch-fanout and --merge-freq-chunks.",
+    )
+    fanout.add_argument(
+        "--wave-size",
+        type=int,
+        default=1000,
+        help=(
+            "Chunks per sequential wave, bounding concurrent relays. <=0 means one"
+            " wave. Default 1000."
+        ),
+    )
+    fanout.add_argument(
+        "--fanout-retry-passes",
+        type=int,
+        default=1,
+        help=(
+            "Re-dispatch passes for chunks still missing after the last wave. A pass"
+            " starts only after every earlier relay has exited. 0 disables. Default 1."
+        ),
+    )
+    fanout.add_argument(
+        "--chunk-driver-cores",
+        type=int,
+        default=1,
+        help=(
+            "Cores for each chunk's QoB driver; it only builds the query, so 1 is"
+            " enough."
+        ),
+    )
+    fanout.add_argument(
+        "--chunk-driver-memory",
+        default="highmem",
+        help=(
+            "Memory class for each chunk's QoB driver; highmem is the smallest that"
+            " compiles the query."
+        ),
+    )
+    fanout.add_argument(
+        "--chunk-worker-cores",
+        default=None,
+        help="Cores per chunk QoB worker; accepts the same values as --worker-cores.",
+    )
+    fanout.add_argument(
+        "--chunk-worker-memory", default=None, help="Memory class per chunk QoB worker."
+    )
+    fanout.add_argument(
+        "--chunk-cpu",
+        type=float,
+        default=0.5,
+        help="CPU per chunk relay; it only waits on its QoB batch. Default 0.5.",
+    )
+    fanout.add_argument(
+        "--chunk-memory",
+        default="standard",
+        help="Memory class per chunk relay. Default standard.",
+    )
+    fanout.add_argument(
+        "--chunk-storage",
+        default="10Gi",
+        help="Storage per chunk relay. Default 10Gi; Batch gives 10Gi for a 5Gi request.",
+    )
+    fanout.add_argument(
+        "--merge-group-size",
+        type=int,
+        default=500,
+        help="Chunk HTs unioned per merge job. Default 500.",
+    )
+    fanout.add_argument(
+        "--n-partitions",
+        type=int,
+        default=None,
+        help=(
+            "Partitions of the final merged or assembled HT. Default: the final job"
+            " does not coalesce. Intermediate merge jobs always write one partition"
+            " per input."
+        ),
+    )
+    fanout.add_argument(
+        "--merge-cpu", type=int, default=4, help="CPU per merge job. Default 4."
+    )
+    fanout.add_argument(
+        "--merge-memory",
+        default="standard",
+        help="Memory class per merge job. Default standard.",
+    )
+    fanout.add_argument(
+        "--merge-storage",
+        default="50Gi",
+        help="Storage per intermediate merge job. Default 50Gi.",
+    )
+    fanout.add_argument(
+        "--final-merge-storage",
+        default="100Gi",
+        help="Storage for the final merge job. Default 100Gi.",
+    )
+    fanout.add_argument(
+        "--batch-image",
+        default=DEFAULT_BATCH_IMAGE,
+        help="Relay image; its Hail version is the one the run uses.",
+    )
+    fanout.add_argument(
+        "--batch-remote-tmpdir",
+        default=None,
+        help=(
+            "gs:// scratch for the Batch ServiceBackend. Default: Hail's configured"
+            " one."
+        ),
+    )
+    fanout.add_argument(
+        "--methods-branch",
+        default="main",
+        help=(
+            "gnomad_methods branch, tag or full commit hash the relays pull, resolved"
+            " to a commit once per run. Default main."
+        ),
+    )
+    fanout.add_argument(
+        "--batch-dry-run",
+        action="store_true",
+        help="Validate the first wave's DAG without running it.",
+    )
+
+    worker = parser.add_argument_group(
+        "batch worker subcommands",
+        "Internal; passed by the orchestrator to its relays.",
+    )
+    worker.add_argument("--run-chunk", action="store_true", help=argparse.SUPPRESS)
+    worker.add_argument("--chunk-index", type=int, default=None, help=argparse.SUPPRESS)
+    worker.add_argument("--chunk-output", default=None, help=argparse.SUPPRESS)
+    worker.add_argument("--code-commits", nargs=2, help=argparse.SUPPRESS)
+    worker.add_argument("--run-merge", action="store_true", help=argparse.SUPPRESS)
+    worker.add_argument(
+        "--merge-inputs", nargs="+", default=None, help=argparse.SUPPRESS
+    )
+    worker.add_argument("--merge-output", default=None, help=argparse.SUPPRESS)
+    worker.add_argument(
+        "--merge-coalesce-to", type=int, default=None, help=argparse.SUPPRESS
+    )
+    return parser
+
+
+if __name__ == "__main__":
+    parser = get_script_argument_parser()
+    args = parser.parse_args()
+
+    args.test = (
+        args.test
+        or args.test_vds
+        or args.test_partitions is not None
+        or args.test_region is not None
+    )
+    provided = [a for a in _BATCH_RESOURCE_PARAMS if getattr(args, a, None) is not None]
+    if provided and args.environment != "batch":
+        parser.error(
+            "Batch arguments ("
+            + ", ".join("--" + a.replace("_", "-") for a in provided)
+            + ") require --environment batch."
+        )
+    if args.test_region is not None and args.test_partitions is not None:
+        parser.error("--test-region and --test-partitions are mutually exclusive.")
+    if args.test_partitions is not None and args.test_partitions < 1:
+        parser.error("--test-partitions must be at least 1.")
+    if args.test_region and args.process_gnomad:
+        parser.error("--test-region only scopes the AoU run; use --chrom for gnomAD.")
+    # --test alone only switches to the test paths, so a single job needs a scope.
+    scoped = args.test_vds or args.test_partitions is not None
+    single_aou_job = args.process_aou and not (
+        args.use_batch_fanout or args.merge_freq_chunks
+    )
+    if args.test and (
+        (single_aou_job and not (scoped or args.test_region))
+        or (args.process_gnomad and not (scoped or args.chrom))
+    ):
+        parser.error(
+            "A test run must limit what it reads: --test-vds, --test-partitions or"
+            " --test-region for --process-aou; --test-vds, --test-partitions or"
+            " --chrom for --process-gnomad."
+        )
+    if args.test_region and args.chrom:
+        parser.error("--test-region already scopes the contig; do not pass --chrom.")
+    # Single-action entry points: each runs one unit, so another entry point or an
+    # in-process step given with it would be skipped or run out of order.
+    entry_points = {
+        "--use-batch-fanout": args.use_batch_fanout,
+        "--merge-freq-chunks": args.merge_freq_chunks,
+        "--assemble-chrom-freq": args.assemble_chrom_freq,
+        "--run-chunk": args.run_chunk,
+        "--run-merge": args.run_merge,
+    }
+    step_flags = {
+        "--process-gnomad": args.process_gnomad,
+        "--merge-datasets": args.merge_datasets,
+    }
+    active_entry = [f for f, v in entry_points.items() if v]
+    if len(active_entry) > 1:
+        parser.error(f"{', '.join(active_entry)} are mutually exclusive entry points.")
+    if active_entry:
+        # --process-aou names the step that the fan-out and its chunk merge run.
+        if active_entry[0] not in ("--use-batch-fanout", "--merge-freq-chunks"):
+            step_flags["--process-aou"] = args.process_aou
+        active_steps = [f for f, v in step_flags.items() if v]
+        if active_steps:
+            parser.error(
+                f"{active_entry[0]} runs on its own; run {', '.join(active_steps)}"
+                " in a separate invocation."
+            )
+    if args.batch_dry_run and not (args.use_batch_fanout or args.merge_freq_chunks):
+        parser.error(
+            "--batch-dry-run only applies to --use-batch-fanout or"
+            " --merge-freq-chunks; other steps would run for real."
+        )
+    if args.test_partitions is not None and (
+        args.use_batch_fanout or args.merge_freq_chunks
+    ):
+        parser.error(
+            "--test-partitions only scopes a single job; the fan-out reads every"
+            " chunk of the test layout. Use --test for the test paths."
+        )
+    if args.merge_datasets and args.chrom:
+        parser.error(
+            "--merge-datasets reads the contig-unscoped HTs; do not pass --chrom."
+        )
+    if args.assemble_chrom_freq and args.freq_output_suffix:
+        parser.error(
+            "--assemble-chrom-freq writes the HT --merge-datasets reads, so"
+            " --freq-output-suffix does not apply to it."
+        )
+    if args.assemble_chrom_freq:
+        # A contig listed twice would be unioned, and counted, twice.
+        args.contigs = list(dict.fromkeys(args.contigs or []))
+        if args.chrom:
+            parser.error(
+                "--assemble-chrom-freq writes the contig-unscoped HT; do not pass --chrom."
+            )
+    if args.run_chunk and None in (
+        args.chunk_index,
+        args.chunk_output,
+        args.code_commits,
+    ):
+        parser.error(
+            "--run-chunk requires --chunk-index, --chunk-output and --code-commits."
+        )
+    if args.run_merge and not (args.merge_inputs and args.merge_output):
+        parser.error("--run-merge requires --merge-inputs and --merge-output.")
+
+    main(args)
