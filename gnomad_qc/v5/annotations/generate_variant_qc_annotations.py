@@ -2286,7 +2286,7 @@ def main(args):
             # Only the AC-info aggregation reads mt.meta; sibling stats don't.
             annotate_meta=args.generate_ac_info_ht,
             # Dead-allele recode on hard-filter removal is a full-width per-row LA
-            # aggregation; sibling stats don't need it (bi-allelic doubletons only).
+            # aggregation; sibling stats don't need it (rare bi-allelic sites only).
             remove_dead_alleles=not sib_only,
             # NOTE: Using args.test here so that sibling stats test can be calculated from
             # a few partitions of the full (not test) VDS).
