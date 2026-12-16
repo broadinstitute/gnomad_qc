@@ -10,6 +10,7 @@ import hailtop.batch as hb
 from hailtop.batch.job import Job
 
 from gnomad_qc.v5.resources.annotations import get_true_positive_vcf_path, info_vcf_path
+from gnomad_qc.v5.resources.constants import BATCH_TMP_BUCKET
 from gnomad_qc.v5.resources.variant_qc import (
     GATK_IMAGE,
     VQSR_FEATURES,
@@ -1038,7 +1039,7 @@ def main(args):
     )
     backend = hb.ServiceBackend(
         billing_project=batch_billing_project,
-        remote_tmpdir="gs://gnomad-tmp-4day/",
+        remote_tmpdir=f"gs://{BATCH_TMP_BUCKET}/",
     )
 
     logger.info("Loading resource json from %s", args.resources)
