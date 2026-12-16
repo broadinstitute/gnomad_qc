@@ -332,11 +332,29 @@ def process_metadata_export(
 
     if not config.keep_data_paths:
         if config.data_type == "exomes":
-            data_to_drop.extend(["cram", "gvcf"])
+            data_to_drop.extend(["cram", "gvcf", "delivered_gvcf"])
         else:
             data_to_drop.append("cram_path")
 
     meta_ht = meta_ht.annotate(project_meta=meta_ht.project_meta.drop(*data_to_drop))
+
+    if config.data_type == "exomes":
+        # Relationship sets list samples from the whole callset; keep the subset's.
+        subset_ids = hl.literal(set(meta_ht.s.collect()), "set<str>")
+        rel = meta_ht.relatedness_inference
+        meta_ht = meta_ht.annotate(
+            relatedness_inference=rel.annotate(
+                **{
+                    field: hl.dict(
+                        rel[field]
+                        .items()
+                        .map(lambda kv: (kv[0], kv[1].intersection(subset_ids)))
+                        .filter(lambda kv: hl.len(kv[1]) > 0)
+                    )
+                    for field in ["relationships", "relationships_high_quality"]
+                }
+            )
+        )
 
     return meta_ht
 
