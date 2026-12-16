@@ -9,7 +9,11 @@ import hail as hl
 import hailtop.batch as hb
 from hailtop.batch.job import Job
 
-from gnomad_qc.v5.resources.annotations import get_true_positive_vcf_path, info_vcf_path
+from gnomad_qc.v5.resources.annotations import (
+    get_true_positive_type,
+    get_true_positive_vcf_path,
+    info_vcf_path,
+)
 from gnomad_qc.v5.resources.variant_qc import (
     GATK_IMAGE,
     VQSR_FEATURES,
@@ -1019,11 +1023,8 @@ def main(args):
     test = args.test
     scatter_count = args.scatter_count
     n_partitions = args.n_partitions
-    transmitted_singletons = args.transmitted_singletons
-    sibling_singletons = args.sibling_singletons
     snp_hard_filter = args.snp_hard_filter
     indel_hard_filter = args.indel_hard_filter
-    true_positive_type = None
     overlap_skip = args.overlap_skip
     batch_billing_project = args.batch_billing_project
     gcp_billing_project = args.gcp_billing_project
@@ -1068,13 +1069,9 @@ def main(args):
             scatter_count=scatter_count,
         ).intervals
 
-    if transmitted_singletons and sibling_singletons:
-        true_positive_type = "transmitted_singleton.sibling_singleton"
-    elif transmitted_singletons:
-        true_positive_type = "transmitted_singleton"
-    elif sibling_singletons:
-        true_positive_type = "sibling_singleton"
-
+    true_positive_type = get_true_positive_type(
+        args.transmitted_singletons, args.sibling_singletons, args.sibling_shared_rare
+    )
     if true_positive_type is not None:
         singleton_vcf_path = get_true_positive_vcf_path(
             adj=args.adj,
@@ -1131,6 +1128,7 @@ def main(args):
         ht = ht.annotate_globals(
             transmitted_singletons=args.transmitted_singletons,
             sibling_singletons=args.sibling_singletons,
+            sibling_shared_rare=args.sibling_shared_rare,
             adj=args.adj,
             indel_features=args.indel_features,
             snp_features=args.snp_features,
@@ -1258,6 +1256,14 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sibling-singletons",
         help="Include sibling singletons in training.",
+        action="store_true",
+    )
+    parser.add_argument(
+        "--sibling-shared-rare",
+        help=(
+            "Include rare sibling-shared variants (AC 3-9, where every carrier is het"
+            " and has a sibling who also carries the variant) in training."
+        ),
         action="store_true",
     )
     parser.add_argument(
