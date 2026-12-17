@@ -29,3 +29,7 @@ repos:
     hooks:
       - id: pydocstyle
         exclude: ^gnomad_qc/v2|^docs/
+  - repo: https://github.com/kynan/nbstripout
+    rev: 0.9.2 # This should be kept in sync with the version in requirements-dev.in
+    hooks:
+      - id: nbstripout
