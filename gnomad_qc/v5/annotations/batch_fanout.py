@@ -1140,11 +1140,17 @@ def orchestrate_tree_merge(
             ),
         )
 
-    def check_written(paths: Sequence[str], what: str) -> None:
+    def check_written(paths: Sequence[str], label: str) -> None:
+        """
+        Raise if any of the outputs a batch should have written is missing.
+
+        :param paths: Output paths to check.
+        :param label: Name of the outputs, used in the error message.
+        """
         missing = [p for p in paths if not file_exists(p)]
         if missing:
             raise FileNotFoundError(
-                f"{len(missing)} of {len(paths)} {what} output(s) missing after the"
+                f"{len(missing)} of {len(paths)} {label} output(s) missing after the"
                 f" batch (first: {missing[0]}); rerun to retry."
             )
 
@@ -1223,8 +1229,8 @@ def union_and_write_hts(
     )
     hts = [hl.read_table(p) for p in input_paths]
     if coalesce_to is not None:
-        # The union builds a context per input per output partition before a later
-        # coalesce applies, so each input is coalesced to its share first.
+        # Coalesce each input before the union, because coalescing only the result
+        # doesn't save the union from setting up every input partition.
         per_input = max(1, coalesce_to // len(hts))
         hts = [ht.naive_coalesce(per_input) for ht in hts]
     merged = hl.Table.union(*hts)
