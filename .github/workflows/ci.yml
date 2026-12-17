@@ -4,12 +4,12 @@ on:
     branches:
       - main
   pull_request:
+permissions:
+  contents: read
 jobs:
   pylint:
     name: Pylint
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v3
@@ -45,8 +45,6 @@ jobs:
   docs:
     name: Build documentation
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v3
