@@ -319,6 +319,17 @@ def process_metadata_export(
     """
     Process metadata and return the processed metadata Table.
 
+    For exomes, ``relatedness_inference.relationships`` and
+    ``relatedness_inference.relationships_high_quality`` keep only the sample IDs
+    that are in the subset, and relationships left with no samples are removed.
+
+    .. note::
+
+        The ``relatedness_filters`` and ``release_relatedness_filters`` flags still
+        describe the whole callset. A sample can be flagged there (for example
+        ``parent_child``) and have an empty relationships dictionary, because its
+        relative is not in the subset.
+
     :param meta_ht: The metadata Table to process.
     :param vmt: The dataset's subsetted  matrixTable containing the samples to keep.
     :param config: Processing configuration.
@@ -332,11 +343,29 @@ def process_metadata_export(
 
     if not config.keep_data_paths:
         if config.data_type == "exomes":
-            data_to_drop.extend(["cram", "gvcf"])
+            data_to_drop.extend(["cram", "gvcf", "delivered_gvcf"])
         else:
             data_to_drop.append("cram_path")
 
     meta_ht = meta_ht.annotate(project_meta=meta_ht.project_meta.drop(*data_to_drop))
+
+    if config.data_type == "exomes":
+        # Relationship sets list samples from the whole callset; keep the subset's.
+        subset_ids = hl.literal(set(meta_ht.s.collect()), "set<str>")
+        rel = meta_ht.relatedness_inference
+        meta_ht = meta_ht.annotate(
+            relatedness_inference=rel.annotate(
+                **{
+                    field: hl.dict(
+                        rel[field]
+                        .items()
+                        .map(lambda kv: (kv[0], kv[1].intersection(subset_ids)))
+                        .filter(lambda kv: hl.len(kv[1]) > 0)
+                    )
+                    for field in ["relationships", "relationships_high_quality"]
+                }
+            )
+        )
 
     return meta_ht
 
@@ -539,7 +568,12 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
     )
     arg_parser.add_argument(
         "--export-meta",
-        help="Pull sample subset metadata and export to a HT and .tsv.",
+        help=(
+            "Pull sample subset metadata and export to a HT and .tsv. For exomes, the"
+            " relationship sets list only samples in the subset, while the relatedness"
+            " filter flags still describe the whole callset, so a flagged sample can"
+            " have no relationships listed."
+        ),
         action="store_true",
     )
     arg_parser.add_argument(
