@@ -60,6 +60,7 @@ from gnomad_qc.v3.utils import hom_alt_depletion_fix
 from gnomad_qc.v4.resources.release import release_sites
 from gnomad_qc.v5.annotations.annotation_utils import annotate_adj_no_dp
 from gnomad_qc.v5.annotations.batch_fanout import (
+    DEFAULT_BATCH_IMAGE,
     RelayJobSpec,
     apply_path_suffix,
     check_resume_commits,
@@ -111,10 +112,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("v5_frequency")
 
-# The fan-out jobs run the Hail version in this image.
-DEFAULT_BATCH_IMAGE = (
-    "us-central1-docker.pkg.dev/broad-mpg-gnomad/images/v5_freq_batch:0.2.140"
-)
 AGE_HIST_BINS = (30, 80, 10)
 # Dropped from both datasets: gq_hist_all is built per site by compute_coverage.py.
 ALL_SAMPLE_QUAL_HISTS = ("gq_hist_all", "dp_hist_all")
