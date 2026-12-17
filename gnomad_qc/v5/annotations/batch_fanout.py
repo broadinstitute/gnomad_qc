@@ -33,6 +33,11 @@ from gnomad_qc.v5.resources.constants import BATCH_REGIONS, BATCH_TMP_BUCKET
 logger = logging.getLogger("v5_batch_fanout")
 
 BATCH_REMOTE_TMPDIR = f"gs://{BATCH_TMP_BUCKET}"
+# Built from info_ht.Dockerfile. The relays run its Hail, 0.2.140.
+DEFAULT_BATCH_IMAGE = (
+    "us-central1-docker.pkg.dev/broad-mpg-gnomad/images/"
+    "gnomad-qc-deps:20261117-hail0.2.140-aiohttp3.13.2-py312"
+)
 
 
 class RelayJobSpec(NamedTuple):
