@@ -113,6 +113,7 @@ from gnomad_qc.resource_utils import check_resource_existence
 from gnomad_qc.v3.resources.meta import meta as v3_meta
 from gnomad_qc.v4.resources.meta import meta as v4_meta
 from gnomad_qc.v5.annotations.batch_fanout import (
+    DEFAULT_BATCH_IMAGE,
     RelayJobSpec,
     apply_path_suffix,
     chunk_intervals_hash,
@@ -166,12 +167,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("v5_coverage_and_an")
 logger.setLevel(logging.INFO)
-
-# Hail version every relay (orchestrator, chunks, merge) installs. WARNING: also
-# a floor for every HT this pipeline reads. Hail's table format is not backward
-# compatible, so lowering the pin without rewriting the input HTs breaks the
-# fan-out (JSON artifacts are immune).
-HAIL_VERSION = "0.2.137"
 
 # Consent-drop samples are removed from each release table they were in. The
 # two gnomAD release tables have different sample sets:
@@ -1871,7 +1866,6 @@ def _submit_orchestrator_batch(args: argparse.Namespace) -> None:
         args.batch_remote_tmpdir,
         "compute_coverage.py",
         gcp_billing_project=args.gcp_billing_project,
-        hail_version=HAIL_VERSION,
     )
     forwarded = [a for a in sys.argv[1:] if a != "--submit-orchestrator"]
     forwarded += ["--methods-branch", methods_commit]
@@ -1989,7 +1983,6 @@ def _orchestrate_coverage_batch(
         args.batch_remote_tmpdir,
         "compute_coverage.py",
         gcp_billing_project=args.gcp_billing_project,
-        hail_version=HAIL_VERSION,
     )
     common_flags_str = _build_relay_common_flags(args, chunk=True)
 
@@ -2080,7 +2073,6 @@ def _orchestrate_coverage_merge(
         args.batch_remote_tmpdir,
         "compute_coverage.py",
         gcp_billing_project=args.gcp_billing_project,
-        hail_version=HAIL_VERSION,
     )
     tree_tag = f"pp{args.partitions_per_chunk}_gs{args.merge_group_size}"
     batch_prefix = f"v5_cov_merge_{project}"
@@ -3134,14 +3126,8 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
     fanout_group.add_argument(
         "--batch-image",
         type=str,
-        default=(
-            "us-central1-docker.pkg.dev/broad-mpg-gnomad/images/"
-            f"v5_freq_batch:{HAIL_VERSION}"
-        ),
-        help=(
-            "Docker image for the relay containers. The default tag is HAIL_VERSION,"
-            " which the relay reinstalls regardless."
-        ),
+        default=DEFAULT_BATCH_IMAGE,
+        help="Docker image for the relay containers, which run the Hail in it.",
     )
     fanout_group.add_argument(
         "--batch-billing-project",
