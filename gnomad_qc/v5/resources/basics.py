@@ -115,6 +115,13 @@ def _init_hail(
     """
     Initialize Hail with environment-appropriate settings and set GRCh38 as default reference.
 
+    .. note::
+
+        On the Batch backend, ``hl.init`` ignores ``tmp_dir`` unless the experimental
+        path is used. Hail's scratch directory then comes from
+        ``HAIL_BATCH_REMOTE_TMPDIR`` or ``batch/remote_tmpdir`` in the caller's Hail
+        config, so this function raises if that location is outside the Batch bucket.
+
     :param log_name: Base name for the log file (without path or extension).
     :param environment: Compute environment. One of "rwb", "batch", or "dataproc". Default is "batch".
     :param billing_project: GCP billing project for requester-pays buckets (batch only).
@@ -197,6 +204,15 @@ def _init_hail(
         # reject it.
         init_kwargs.pop("jvm_heap_size", None)
         hl.init(**init_kwargs)
+    if environment == "batch" and not f"{hl.tmp_dir()}/".startswith(
+        f"gs://{BATCH_BUCKET}/"
+    ):
+        raise ValueError(
+            f"Hail's Batch scratch directory is {hl.tmp_dir()}, which is outside"
+            f" gs://{BATCH_BUCKET}. Set HAIL_BATCH_REMOTE_TMPDIR to"
+            f" gs://{BATCH_TMP_BUCKET}, or unset it and run `hailctl config set"
+            f" batch/remote_tmpdir gs://{BATCH_TMP_BUCKET}`."
+        )
     hl.default_reference("GRCh38")
 
 
