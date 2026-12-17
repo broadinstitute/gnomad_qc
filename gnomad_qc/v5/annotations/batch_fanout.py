@@ -1140,18 +1140,18 @@ def orchestrate_tree_merge(
             ),
         )
 
-    def check_written(paths: Sequence[str], label: str) -> None:
+    def check_written(paths: Sequence[str], step_label: str) -> None:
         """
         Raise if any of the outputs a batch should have written is missing.
 
         :param paths: Output paths to check.
-        :param label: Name of the outputs, used in the error message.
+        :param step_label: Name of the merge step, used in the error message.
         """
         missing = [p for p in paths if not file_exists(p)]
         if missing:
             raise FileNotFoundError(
-                f"{len(missing)} of {len(paths)} {label} output(s) missing after the"
-                f" batch (first: {missing[0]}); rerun to retry."
+                f"{len(missing)} of {len(paths)} {step_label} output(s) missing"
+                f" after the batch (first: {missing[0]}); rerun to retry."
             )
 
     inputs = list(inputs)
