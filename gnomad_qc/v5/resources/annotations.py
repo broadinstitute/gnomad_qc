@@ -261,7 +261,6 @@ def get_freq(
 
 def get_ac_homalt_and_hists(
     version: str = CURRENT_ANNOTATION_VERSION,
-    data_type: str = "genomes",
     test: bool = False,
     data_set: str = "aou",
     environment: str = "batch",
@@ -274,7 +273,6 @@ def get_ac_homalt_and_hists(
     only; its AN comes from the all-sites AN release when the datasets are merged.
 
     :param version: Version of annotation path to return.
-    :param data_type: Data type of annotation resource ("genomes" or "exomes").
     :param test: Whether to use a tmp path for testing.
     :param data_set: Data set of annotation resource. Must be "aou" or "gnomad".
         Default is "aou".
@@ -288,7 +286,7 @@ def get_ac_homalt_and_hists(
     assert data_set in ["aou", "gnomad"], "data_set must be either 'aou' or 'gnomad'"
     suffix_str = f".{suffix}" if suffix else ""
     return TableResource(
-        f"{_annotations_root(version, test, data_type, data_set, environment)}/{data_set}.genomes.v{version}.ac_homalt_and_hists{suffix_str}.ht"
+        f"{_annotations_root(version, test, 'genomes', data_set, environment)}/{data_set}.genomes.v{version}.ac_homalt_and_hists{suffix_str}.ht"
     )
 
 
