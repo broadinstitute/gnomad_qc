@@ -1183,7 +1183,8 @@ def _load_project_vds(
         # cutoff here and the haploid one in generate_frequency.py. Adjusting
         # first was measured output-identical and ~12% more expensive on a chrX
         # chunk. The post-densify adjustment in compute_stats_per_ref_site is
-        # still required: reference blocks densify as diploid hom-ref.
+        # still required: reference blocks densify as diploid hom-ref, and it is
+        # what sets XX calls on chrY to missing.
         vmt = vmt.annotate_entries(DP=hl.sum(vmt.LAD))
         vmt = vmt.annotate_entries(adj=get_adj_expr(vmt.LGT, vmt.GQ, vmt.DP, vmt.LAD))
         rmt = vds.reference_data
