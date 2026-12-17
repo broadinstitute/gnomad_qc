@@ -14,6 +14,7 @@ from gnomad_qc.v5.resources.annotations import (
     get_true_positive_vcf_path,
     info_vcf_path,
 )
+from gnomad_qc.v5.resources.basics import _init_hail
 from gnomad_qc.v5.resources.constants import BATCH_TMP_BUCKET
 from gnomad_qc.v5.resources.variant_qc import (
     GATK_IMAGE,
@@ -1012,13 +1013,10 @@ def make_vqsr_jobs(
 
 def main(args):
     """Run VQSR variant qc workflow."""
-    hl.init(
-        backend="batch",
+    _init_hail(
+        "vqsr",
+        billing_project=args.gcp_billing_project,
         app_name=args.app_name,
-        tmp_dir="gs://gnomad-tmp-4day",
-        gcs_requester_pays_configuration=args.gcp_billing_project,
-        default_reference="GRCh38",
-        regions=["us-central1"],
     )
 
     test = args.test
