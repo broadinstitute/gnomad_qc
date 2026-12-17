@@ -319,6 +319,17 @@ def process_metadata_export(
     """
     Process metadata and return the processed metadata Table.
 
+    For exomes, ``relatedness_inference.relationships`` and
+    ``relatedness_inference.relationships_high_quality`` keep only the sample IDs
+    that are in the subset, and relationships left with no samples are removed.
+
+    .. note::
+
+        The ``relatedness_filters`` and ``release_relatedness_filters`` flags still
+        describe the whole callset. A sample can be flagged there (for example
+        ``parent_child``) and have an empty relationships dictionary, because its
+        relative is not in the subset.
+
     :param meta_ht: The metadata Table to process.
     :param vmt: The dataset's subsetted  matrixTable containing the samples to keep.
     :param config: Processing configuration.
@@ -557,7 +568,12 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
     )
     arg_parser.add_argument(
         "--export-meta",
-        help="Pull sample subset metadata and export to a HT and .tsv.",
+        help=(
+            "Pull sample subset metadata and export to a HT and .tsv. For exomes, the"
+            " relationship sets list only samples in the subset, while the relatedness"
+            " filter flags still describe the whole callset, so a flagged sample can"
+            " have no relationships listed."
+        ),
         action="store_true",
     )
     arg_parser.add_argument(
