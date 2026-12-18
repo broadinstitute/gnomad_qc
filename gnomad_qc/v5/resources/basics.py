@@ -1,8 +1,14 @@
 """Script containing generic resources."""
 
+import atexit
 import logging
+import os
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
 from os import getenv
-from typing import Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, TextIO, Tuple, Union
 
 import hail as hl
 from gnomad.resources.resource_utils import (
@@ -103,6 +109,92 @@ aou_test_dataset = VariantDatasetResource(
 )
 
 
+class _Tee:
+    """Write to a stream and also to a log file while the file is open."""
+
+    def __init__(self, stream: TextIO, file: TextIO) -> None:
+        self._stream = stream
+        self._file = file
+
+    def write(self, s: str) -> int:
+        """Write `s` to the stream and the log file."""
+        self._stream.write(s)
+        if not self._file.closed:
+            self._file.write(s)
+        return len(s)
+
+    def flush(self) -> None:
+        """Flush the stream and the log file."""
+        self._stream.flush()
+        if not self._file.closed:
+            self._file.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _save_output_at_exit(log_name: str, dest: str, requester_pays_config: str) -> None:
+    """
+    Copy this process's terminal output to `dest` when the process exits.
+
+    Tees `sys.stdout`, `sys.stderr`, and logging handlers that write to them into a
+    local temp file, then uploads it at exit (including after an uncaught exception).
+    The local file is removed after a successful upload and kept if the upload fails.
+    Output is not saved if the process is killed (e.g. SIGKILL).
+
+    :param log_name: Base name for the local temp file.
+    :param dest: Destination URI for the saved output.
+    :param requester_pays_config: GCS requester pays billing project.
+    :return: None.
+    """
+    fd, local_path = tempfile.mkstemp(prefix=f"{log_name}.", suffix=".log")
+    f = os.fdopen(fd, "w", buffering=1)
+    originals = (sys.stdout, sys.stderr)
+    loggers = [logging.getLogger()] + [
+        lg
+        for lg in logging.Logger.manager.loggerDict.values()
+        if isinstance(lg, logging.Logger)
+    ]
+    for lg in loggers:
+        for h in lg.handlers:
+            if isinstance(h, logging.StreamHandler) and h.stream in originals:
+                h.setStream(_Tee(h.stream, f))
+    sys.stdout = _Tee(sys.stdout, f)
+    sys.stderr = _Tee(sys.stderr, f)
+
+    def _upload() -> None:
+        """Close the local log file and copy it to `dest`."""
+        f.close()
+        # Copy in a fresh interpreter: thread pools (used by hailtop.fs) are
+        # unavailable once this interpreter starts shutting down.
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, hailtop.fs as hfs; "
+                "hfs.copy(sys.argv[1], sys.argv[2], "
+                "requester_pays_config=sys.argv[3])",
+                local_path,
+                dest,
+                requester_pays_config,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            os.remove(local_path)
+            originals[1].write(f"Saved terminal output to {dest}\n")
+        else:
+            err = result.stderr.strip().splitlines()
+            originals[1].write(
+                f"Could not save terminal output to {dest}: "
+                f"{err[-1] if err else 'unknown error'}\n"
+                f"Local copy kept at {local_path}\n"
+            )
+
+    atexit.register(_upload)
+
+
 def _init_hail(
     log_name: str,
     environment: str = "batch",
@@ -110,6 +202,7 @@ def _init_hail(
     tmp_dir_days: Optional[int] = 4,
     experimental: bool = False,
     batch_id: Optional[int] = None,
+    save_output: bool = True,
     **kwargs,
 ) -> None:
     """
@@ -134,6 +227,9 @@ def _init_hail(
         (attach-to-batch is only exposed via ``hl.experimental.init``).
         When unset and ``experimental=True``, falls back to the
         ``HAIL_BATCH_ID`` env var.
+    :param save_output: If True (batch only), save this process's terminal output to
+        the timestamped log path at exit. See :func:`_save_output_at_exit`. Default is
+        True.
     :param kwargs: Additional keyword arguments forwarded to hl.init() in all
         environments. None values are silently dropped, so optional params (e.g.
         batch resource params from :func:`_get_batch_resource_kwargs`, or
@@ -158,6 +254,7 @@ def _init_hail(
             )
         batch_id = int(env_batch_id)
 
+    billing_project = billing_project or "broad-mpg-gnomad"
     log = (
         f"/home/jupyter/workspaces/gnomadproduction/{log_name}.log"
         if environment == "rwb"
@@ -165,6 +262,11 @@ def _init_hail(
             log_name, environment=environment, tmp_dir_days=tmp_dir_days
         )
     )
+    if environment == "batch":
+        # Timestamp the log path so each run's saved output is kept separately.
+        log = f"{log.removesuffix('.log')}.{datetime.now():%Y%m%d_%H%M%S}.log"
+        if save_output:
+            _save_output_at_exit(log_name, log, billing_project)
     init_kwargs = {
         "log": log,
         "tmp_dir": qc_temp_prefix(environment=environment, days=tmp_dir_days),
@@ -174,9 +276,7 @@ def _init_hail(
         init_kwargs.update(
             {
                 "backend": "batch",
-                "gcs_requester_pays_configuration": (
-                    billing_project or "broad-mpg-gnomad"
-                ),
+                "gcs_requester_pays_configuration": billing_project,
                 "regions": ["us-central1"],
             }
         )
