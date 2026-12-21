@@ -33,6 +33,11 @@ from gnomad_qc.v5.resources.constants import BATCH_REGIONS, BATCH_TMP_BUCKET
 logger = logging.getLogger("v5_batch_fanout")
 
 BATCH_REMOTE_TMPDIR = f"gs://{BATCH_TMP_BUCKET}"
+# Built from info_ht.Dockerfile. The relays run its Hail, 0.2.140.
+DEFAULT_BATCH_IMAGE = (
+    "us-central1-docker.pkg.dev/broad-mpg-gnomad/images/"
+    "gnomad-qc-deps:20261117-hail0.2.140-aiohttp3.13.2-py312"
+)
 
 
 class RelayJobSpec(NamedTuple):
@@ -63,6 +68,39 @@ def resolve_commit() -> str:
     """
     return os.getenv("GNOMAD_QC_COMMIT") or (
         subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
+    )
+
+
+def resolve_methods_commit(ref: str) -> str:
+    """
+    Return the gnomad_methods commit ``ref`` points to now.
+
+    Relays download gnomad_methods when they start, so a branch name would let one
+    run mix commits if the branch moved.
+
+    :param ref: Branch, tag or full commit hash.
+    :return: Full commit hash.
+    """
+    if re.fullmatch(r"[0-9a-f]{40}", ref):
+        return ref
+    # Exact names: a bare name also matches every ref that ends in "/<name>". The
+    # "^{}" entry is the commit behind an annotated tag.
+    names = [f"refs/heads/{ref}", f"refs/tags/{ref}^{{}}", f"refs/tags/{ref}"]
+    out = subprocess.check_output(
+        [
+            "git",
+            "ls-remote",
+            "https://github.com/broadinstitute/gnomad_methods.git",
+            *names,
+        ]
+    )
+    found = dict(reversed(line.split()) for line in out.decode().splitlines())
+    for name in names:
+        if name in found:
+            return found[name]
+    raise ValueError(
+        f"gnomad_methods has no branch or tag named {ref}; pass a branch, a tag or"
+        " a full 40-character commit hash."
     )
 
 
@@ -192,6 +230,30 @@ def qob_sizing_flags(args: argparse.Namespace) -> List[str]:
     return flags
 
 
+def jobs_that_never_started(batch: Any) -> Set[str]:
+    """
+    Return the names of jobs that errored before their container started.
+
+    Only these are safe to resubmit: nothing ran, so no memory was used and no QoB
+    batch was launched. The worker must have reported the image pull and no run. A
+    job with no status, as when its machine died (one way running out of memory
+    shows up), is never included.
+
+    :param batch: Finished ``hailtop.batch_client`` Batch.
+    :return: Job names.
+    """
+    names = set()
+    for job in batch.jobs():
+        if job["state"] != "Error":
+            continue
+        status = batch.get_job(job["job_id"]).status().get("status") or {}
+        main = (status.get("container_statuses") or {}).get("main") or {}
+        timing = main.get("timing") or {}
+        if "pulling" in timing and "running" not in timing:
+            names.add(job["name"])
+    return names
+
+
 def submit_relay_batch(
     batch_image: str,
     backend_kwargs: Dict[str, str],
@@ -200,6 +262,7 @@ def submit_relay_batch(
     log_label: str,
     *,
     dry_run: bool,
+    resubmit_unstarted: bool = True,
 ) -> Optional[int]:
     """
     Submit one Hail Batch of relay jobs and wait for it.
@@ -207,7 +270,9 @@ def submit_relay_batch(
     Relays are non-spot because a preempted relay leaves the QoB batch it was
     waiting on running with nobody to collect it. For the same reason callers
     normally ask for one attempt: a Batch retry cannot cancel that orphaned batch
-    and would run alongside it.
+    and would run alongside it. Jobs that errored before their container started
+    (see :func:`jobs_that_never_started`) cannot have left one, so they are
+    resubmitted once.
 
     :param batch_image: Docker image for the relay containers.
     :param backend_kwargs: kwargs for ``hb.ServiceBackend``.
@@ -215,6 +280,7 @@ def submit_relay_batch(
     :param job_specs: Jobs to submit; nothing is submitted when empty.
     :param log_label: Noun for log messages ("chunk", "merge").
     :param dry_run: Validate the batch without running it.
+    :param resubmit_unstarted: Resubmit jobs that never started. Default is True.
     :return: Batch id, or None when nothing ran.
     """
     if not job_specs:
@@ -243,9 +309,32 @@ def submit_relay_batch(
             dry_run,
         )
         submitted = batch.run(dry_run=dry_run)
-        return getattr(submitted, "id", None)
+        unstarted = (
+            jobs_that_never_started(submitted)
+            if submitted is not None and resubmit_unstarted
+            else set()
+        )
     finally:
         backend.close()
+    if unstarted:
+        logger.warning(
+            "%d %s job(s) of '%s' errored before their container started;"
+            " resubmitting once: %s",
+            len(unstarted),
+            log_label,
+            batch_name,
+            sorted(unstarted),
+        )
+        submit_relay_batch(
+            batch_image,
+            backend_kwargs,
+            f"{batch_name}_resubmit",
+            [spec for spec in job_specs if spec.name in unstarted],
+            log_label,
+            dry_run=False,
+            resubmit_unstarted=False,
+        )
+    return getattr(submitted, "id", None)
 
 
 # ---------------------------------------------------------------------------
@@ -688,6 +777,38 @@ def write_failed_chunks_manifest(
     return path
 
 
+def check_resume_commits(
+    ht_path: str, intervals_hash: str, commits: Dict[str, str], overwrite: bool
+) -> None:
+    """
+    Stop a resumed fan-out whose code commits differ from the finished chunks'.
+
+    A merge that compares code commits refuses chunks from two runs, so this fails
+    before more chunks are paid for. The commits are kept beside the chunks.
+
+    :param ht_path: Final HT path.
+    :param intervals_hash: Layout hash.
+    :param commits: Repository name to the commit this run's relays check out.
+    :param overwrite: Whether this run rebuilds every chunk.
+    :return: None.
+    """
+    path = f"{_base(ht_path)}_chunks/{intervals_hash}/_code_commits.json"
+    resuming = not overwrite and list_present_chunk_indices(ht_path, intervals_hash)
+    if resuming and hfs.exists(path):
+        with hfs.open(path) as f:
+            previous = json.load(f)
+        if previous != commits:
+            raise SystemExit(
+                f"The finished chunks ran {previous} but this run would use"
+                f" {commits}, and the merge refuses chunks from different commits."
+                " Rerun on the earlier commits (check out that gnomad_qc commit and"
+                " pass that gnomad_methods commit to --methods-branch), or pass"
+                " --overwrite to rebuild every chunk."
+            )
+    with hfs.open(path, "w") as f:
+        f.write(json.dumps(commits, indent=2) + "\n")
+
+
 # ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
@@ -1019,6 +1140,20 @@ def orchestrate_tree_merge(
             ),
         )
 
+    def check_written(paths: Sequence[str], step_label: str) -> None:
+        """
+        Raise if any of the outputs a batch should have written is missing.
+
+        :param paths: Output paths to check.
+        :param step_label: Name of the merge step, used in the error message.
+        """
+        missing = [p for p in paths if not file_exists(p)]
+        if missing:
+            raise FileNotFoundError(
+                f"{len(missing)} of {len(paths)} {step_label} output(s) missing"
+                f" after the batch (first: {missing[0]}); rerun to retry."
+            )
+
     inputs = list(inputs)
     level = 1
     while len(inputs) > gs:
@@ -1048,7 +1183,9 @@ def orchestrate_tree_merge(
             )
             for idx in pending
         ]
-        submit(f"{batch_prefix}_L{level:02d}", specs, "merge")
+        # A failed batch does not raise, so check the outputs before building on them.
+        if submit(f"{batch_prefix}_L{level:02d}", specs, "merge") is not None:
+            check_written(out_paths, f"level {level} merge group")
         inputs = out_paths
         level += 1
 
@@ -1060,11 +1197,15 @@ def orchestrate_tree_merge(
         final_coalesce_to,
         final_merge_storage,
     )
-    submit(f"{batch_prefix}_final", [final], "final-merge")
+    if submit(f"{batch_prefix}_final", [final], "final-merge") is not None:
+        check_written([final_output_path], "final HT")
 
 
 def union_and_write_hts(
-    input_paths: Sequence[str], output_path: str, coalesce_to: Optional[int] = None
+    input_paths: Sequence[str],
+    output_path: str,
+    coalesce_to: Optional[int] = None,
+    same_globals: Optional[Sequence[str]] = None,
 ) -> None:
     """
     Union HTs that share a schema and globals, and write the result.
@@ -1076,6 +1217,8 @@ def union_and_write_hts(
     :param input_paths: HT paths to union.
     :param output_path: Destination path, overwritten.
     :param coalesce_to: ``naive_coalesce`` target before writing, or None.
+    :param same_globals: Global fields that must be equal in every input; the write
+        errors if they are not. Default is None.
     :return: None.
     """
     logger.info(
@@ -1084,7 +1227,27 @@ def union_and_write_hts(
         output_path,
         coalesce_to,
     )
-    merged = hl.Table.union(*[hl.read_table(p) for p in input_paths])
+    hts = [hl.read_table(p) for p in input_paths]
+    if coalesce_to is not None:
+        # Coalesce each input before the union, because coalescing only the result
+        # doesn't save the union from setting up every input partition.
+        per_input = max(1, coalesce_to // len(hts))
+        hts = [ht.naive_coalesce(per_input) for ht in hts]
+    merged = hl.Table.union(*hts)
+    if same_globals and len(hts) > 1:
+        first = merged.globals.select(*same_globals)
+        same = hl.all(
+            [ht.index_globals().select(*same_globals) == first for ht in hts[1:]]
+        )
+        merged = merged.annotate_globals(
+            **{
+                same_globals[0]: (
+                    hl.case()
+                    .when(same, merged.globals[same_globals[0]])
+                    .or_error(f"Inputs differ in globals {list(same_globals)}.")
+                )
+            }
+        )
     if coalesce_to is not None:
         merged = merged.naive_coalesce(coalesce_to)
     merged.write(output_path, overwrite=True)
