@@ -498,17 +498,19 @@ def get_gen_anc_pr_ht(
 
 def per_grp_min_rf_probs_json_path(
     version: str = CURRENT_SAMPLE_QC_VERSION,
+    test: bool = False,
     environment: str = "batch",
 ):
     """
     Get path to JSON file containing per genetic ancestry group minimum RF probabilities.
 
     :param version: Version of the JSON to return.
+    :param test: Whether the minimum RF probabilities were inferred from a test dataset.
     :param environment: Environment to use. Default is "batch". Must be one of "rwb"
         or "batch".
     :return: Path to per genetic ancestry group minimum RF probabilities JSON.
     """
-    return f"{get_sample_qc_root(version, data_type='joint', environment=environment)}/genetic_ancestry_inference/gnomad.joint.v{version}.gen_anc_min_probs.json"
+    return f"{get_sample_qc_root(version, test, data_type='joint', environment=environment)}/genetic_ancestry_inference/gnomad.joint.v{version}.gen_anc_min_probs.json"
 
 
 ######################################################################

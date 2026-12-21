@@ -30,6 +30,7 @@ from gnomad.utils.vcf import adjust_vcf_incompatible_types
 
 from gnomad_qc.v4.resources.annotations import get_info as get_v4_info
 from gnomad_qc.v5.resources.annotations import get_true_positive_vcf_path, info_vcf_path
+from gnomad_qc.v5.resources.basics import _init_hail
 from gnomad_qc.v5.resources.variant_qc import VQSR_FEATURES
 
 logging.basicConfig(format="%(levelname)s (%(name)s %(lineno)s): %(message)s")
@@ -128,13 +129,7 @@ def build_true_positive_vcf(region: str) -> None:
 
 def main(args):
     """Create the VQSR test info VCF and true-positive VCF from v4 data."""
-    hl.init(
-        backend="batch",
-        tmp_dir="gs://gnomad-tmp-4day",
-        gcs_requester_pays_configuration=args.gcp_billing_project,
-        default_reference="GRCh38",
-        regions=["us-central1"],
-    )
+    _init_hail("create_vqsr_test_data", billing_project=args.gcp_billing_project)
 
     build_info_vcf(args.test_region, info_vcf_path(test=True))
 

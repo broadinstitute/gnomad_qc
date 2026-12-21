@@ -811,6 +811,9 @@ def main(args):
             )
 
             gen_anc = get_gen_anc_ht(test=use_tmp_path, environment=environment)
+            min_probs_path = per_grp_min_rf_probs_json_path(
+                test=use_tmp_path, environment=environment
+            )
             if args.infer_per_grp_min_rf_probs:
                 min_probs = infer_per_grp_min_rf_probs(
                     get_gen_anc_pr_ht(test=use_tmp_path, environment=environment).ht(),
@@ -825,14 +828,10 @@ def main(args):
                     gen_anc: cutoff["min_prob_cutoff"]
                     for gen_anc, cutoff in min_probs.items()
                 }
-                with hl.hadoop_open(
-                    per_grp_min_rf_probs_json_path(environment=environment), "w"
-                ) as d:
+                with hl.hadoop_open(min_probs_path, "w") as d:
                     d.write(json.dumps(min_probs))
 
-            with hl.hadoop_open(
-                per_grp_min_rf_probs_json_path(environment=environment), "r"
-            ) as d:
+            with hl.hadoop_open(min_probs_path, "r") as d:
                 min_probs = json.load(d)
             logger.info(
                 "Using the following min prob cutoff per ancestry group: %s", min_probs
@@ -1037,10 +1036,11 @@ def get_script_argument_parser() -> argparse.ArgumentParser:
         "--apply-per-grp-min-rf-probs",
         help=(
             "Apply per genetic ancestry group minimum RF probabilities for finalized group "
-            "assignment instead of using '--min-grp-prob' for all samples. There must "
-            "be a JSON file located in the path defined by the "
+            "assignment instead of using '--min-gen-anc-prob' for all samples. There "
+            "must be a JSON file located in the path defined by the "
             "'per_grp_min_rf_probs_json_path' resource, or "
-            "'--infer-per-grp-min-rf-probs' must be used."
+            "'--infer-per-grp-min-rf-probs' must be used. With '--test' or "
+            "'--test-on-chr20', the JSON file is read from the test path."
         ),
         action="store_true",
     )

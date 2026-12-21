@@ -71,6 +71,11 @@ pip install -r requirements-dev.txt
 pre-commit install
 ```
 
+Before running v5 on Batch, run `hailctl config set batch/remote_tmpdir <path>`
+with the Batch temp path (`gs://` followed by `BATCH_TMP_BUCKET` in
+`v5/resources/constants.py`).
+`HAIL_BATCH_REMOTE_TMPDIR` overrides that setting when it is set.
+
 ### Formatting and linting
 Pre-commit hooks (`.pre-commit-config.yaml`) run on every commit once
 installed; `pre-commit run --all-files` runs them by hand. CI additionally runs
@@ -129,7 +134,7 @@ difference is recorded — the rest of this file describes the shared pattern.
 | | v2–v4 | v5 |
 |---|---|---|
 | Submitting a step | `hailctl dataproc submit <cluster> script.py --step` | `python script.py --environment batch --step` (Hail Query-on-Batch, the primary backend). The other environments are `rwb` (All of Us Researcher Workbench) and `dataproc`, which is still submitted with `hailctl dataproc submit`. |
-| Hail init | `hl.init(...)` in the script | `_init_hail(...)` from `v5/resources/basics.py`, called before any Hail work; it owns environment validation, GCS bucket routing, the tmp dir, and the GRCh38 default. |
+| Hail init | `hl.init(...)` in the script | `_init_hail(...)` from `v5/resources/basics.py`, called before any Hail work; it owns environment validation, GCS bucket routing, the tmp dir, and the GRCh38 default. On Batch, `hl.init` ignores `tmp_dir` and Hail's scratch comes from `HAIL_BATCH_REMOTE_TMPDIR` or the caller's `batch/remote_tmpdir` (`hl.experimental.init` uses `tmp_dir` instead); `_init_hail` stops if the scratch is outside the Batch bucket. |
 | Resource getters | `version`, `test` | also `environment` |
 | Standard flags | `--overwrite`, `--test` | also `--environment` |
 | Step gating | `check_resource_existence` from `gnomad_qc/resource_utils.py` (v4; rare before that) | same, sometimes via the `_check_resource_existence` wrapper below |
@@ -333,7 +338,8 @@ scale, rather than calling a change verified.
   not bugs to refactor.
 - **Never hardcode a `gs://` dataset path** — go through a resource object in
   the version's `resources/` package. Hail scratch dirs (`tmp_dir="gs://gnomad-tmp-..."`
-  in `hl.init`) are the accepted exception.
+  in `hl.init`) are the accepted exception; on Batch that argument is ignored
+  (see the version table).
 - **Never shut down a Dataproc cluster or cancel a Hail Batch job without
   checking with the user first.**
 
