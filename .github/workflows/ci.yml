@@ -35,6 +35,8 @@ jobs:
         run: isort --check-only gnomad_qc
       - name: Check comment formatting
         run: autopep8 --exit-code --diff gnomad_qc
+      - name: Check notebook outputs are stripped
+        run: git ls-files -z '*.ipynb' | xargs -0 -r nbstripout --verify
       - name: Run Pylint
         run: ./lint --disable=W
       - name: Check docstrings
