@@ -317,6 +317,31 @@ def get_binned_concordance(
     )
 
 
+def final_filter(
+    test: bool = False, environment: str = "batch"
+) -> VersionedTableResource:
+    """
+    Get the finalized variant QC filtering Table of the All of Us variants.
+
+    Its filters and flags use All of Us release sample counts only. Combining them
+    with gnomAD's filters for the release is left to a later step.
+
+    :param test: Whether to use a tmp path for variant QC tests.
+    :param environment: Environment to use. Default is "batch". Must be one of "rwb",
+        "batch", or "dataproc".
+    :return: VersionedTableResource for the final filter Table.
+    """
+    return VersionedTableResource(
+        CURRENT_VARIANT_QC_RESULT_VERSION,
+        {
+            version: TableResource(
+                f"{_variant_qc_root(version, test=test, environment=environment)}/gnomad.genomes.v{version}.final_filter.ht"
+            )
+            for version in VARIANT_QC_RESULT_VERSIONS
+        },
+    )
+
+
 def get_iforest_run_prefix(
     model_id: str,
     version: str = CURRENT_VARIANT_QC_RESULT_VERSION,
