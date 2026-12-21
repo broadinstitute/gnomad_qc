@@ -39,25 +39,25 @@ The available key combinations for the 'freq_index_dict' are as follows:
 
 group, e.g. “adj”, “raw”
 sex_group, e.g. “XX_adj”
-subset_group, e.g. “non_aou_raw”
+subset_group, e.g. “aou_raw”
 gen-anc_group, e.g. “afr_adj”
 gen-anc_sex_group, e.g. “ami_XX_adj”
-subset_gen-anc_group, e.g. “non_aou_sas_adj”
-subset_sex_group, e.g. “non_aou_XY_adj”
-subset_gen-anc_sex_group, e.g. “non_aou_mid_XX_adj”,
-downsampling_group_gen-anc, e.g. “1373_afr_adj”
+subset_gen-anc_group, e.g. “aou_sas_adj”
+subset_sex_group, e.g. “aou_XY_adj”
+subset_gen-anc_sex_group, e.g. “aou_mid_XX_adj”,
+subset_downsampling_gen-anc_group, e.g. “aou_1373_afr_adj”
 
 The example below shows how to access the entry of the high quality genotypes
 (group: adj) of XX individuals (sex: XX) labeled as AFR (gen_anc: AFR)
 in the HT:
 
-    # Use the key 'afr-XX-adj' to retrieve the index of this group's frequency data in 'freq'
-    ht = ht.annotate(afr_XX_freq=ht.freq[ht.freq_index_dict['afr-XX-adj']])
+    # Use the key 'afr_XX_adj' to retrieve the index of this group's frequency data in 'freq'
+    ht = ht.annotate(afr_XX_freq=ht.freq[ht.freq_index_dict['afr_XX_adj']])
 
 The above example will retrieve the entire frequency struct for each variant. To grab a
 certain statistic, such as AC, specify the statistic after the value:
 
-    ht = ht.annotate(afr_XX_AC=ht.freq[ht.freq_index_dict['afr-XX-adj']].AC)
+    ht = ht.annotate(afr_XX_AC=ht.freq[ht.freq_index_dict['afr_XX_adj']].AC)
 
 This same approach can be applied to the filtering allele frequency (FAF) array, 'faf',
 by using the 'faf_index_dict'. For more information, please visit the FAQ page:
