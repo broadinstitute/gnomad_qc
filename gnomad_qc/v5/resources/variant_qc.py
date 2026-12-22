@@ -1,6 +1,10 @@
 """Script containing variant QC related resources for v5."""
 
 import hailtop.batch as hb
+from gnomad.resources.grch38.reference_data import (
+    na12878_giab,
+    na12878_giab_hc_intervals,
+)
 from gnomad.resources.resource_utils import (
     TableResource,
     VariantDatasetResource,
@@ -9,6 +13,7 @@ from gnomad.resources.resource_utils import (
 
 from gnomad_qc.v5.resources.basics import (
     _ALL_ENVIRONMENTS,
+    _SAMPLE_DATA_ENVIRONMENTS,
     _get_base_bucket,
     _validate_environment,
     qc_temp_prefix,
@@ -17,6 +22,7 @@ from gnomad_qc.v5.resources.constants import (
     CURRENT_VARIANT_QC_RESULT_VERSION,
     CURRENT_VARIANT_QC_VERSION,
     VARIANT_QC_RESULT_VERSIONS,
+    VARIANT_QC_VERSIONS,
 )
 
 # Variant QC model features, keyed by variant type. GATK trains a separate model per
@@ -160,6 +166,47 @@ def get_truth_samples_combiner_plan(test: bool = False) -> str:
     return f"{_variant_qc_root(version='5.0', environment='batch')}/aou/truth_samples/truth_samples_combiner_plan.json"
 
 
+TRUTH_SAMPLES = {
+    "NA12878": {
+        "truth_mt": na12878_giab,
+        "hc_intervals": na12878_giab_hc_intervals,
+    },
+}
+"""
+Truth data for samples in `truth_samples_vds`, keyed by truth sample name.
+
+    - truth_mt: Truth sample MatrixTable resource
+    - hc_intervals: High confidence interval Table resource in truth sample
+
+The sample's ID in the VDS is not stored in this repo (see
+`truth_samples_gvcf_paths`), so evaluation.py takes it on the command line.
+"""
+
+
+def get_callset_truth_data(
+    truth_sample: str, test: bool = False, environment: str = "batch"
+) -> VersionedTableResource:
+    """
+    Get the Table of a truth sample's calls joined with its truth data.
+
+    :param truth_sample: Name of the truth sample, a key of `TRUTH_SAMPLES`.
+    :param test: Whether to use a tmp path for variant QC tests.
+    :param environment: Environment to use. Default is "batch". Must be one of "rwb"
+        or "batch".
+    :return: VersionedTableResource for the merged truth sample Table.
+    """
+    _validate_environment(environment, _SAMPLE_DATA_ENVIRONMENTS)
+    return VersionedTableResource(
+        CURRENT_VARIANT_QC_VERSION,
+        {
+            version: TableResource(
+                f"{_variant_qc_root(version, test=test, environment=environment)}/truth_samples/gnomad.genomes.v{version}.{truth_sample}.ht"
+            )
+            for version in VARIANT_QC_VERSIONS
+        },
+    )
+
+
 ######################################################################
 # Variant QC model / result resources
 ######################################################################
@@ -205,6 +252,65 @@ def get_variant_qc_result(
         {
             version: TableResource(
                 f"{_variant_qc_root(version, test=test, data_type=data_type, environment=environment)}/{model_type}/models/{model_id}/gnomad.{data_type}.v{version}.{model_type}_result{'' if split else '.unsplit'}.ht"
+            )
+            for version in VARIANT_QC_RESULT_VERSIONS
+        },
+    )
+
+
+def get_score_bins(
+    model_id: str,
+    aggregated: bool,
+    test: bool = False,
+    environment: str = "batch",
+) -> VersionedTableResource:
+    """
+    Get the Table of a model's scores annotated with bins based on score rank.
+
+    :param model_id: Model ID of the variant QC run. Must start with ``rf_``,
+        ``vqsr_``, or ``if_``.
+    :param aggregated: Whether to return the Table of variant counts aggregated by
+        bin instead of the per-variant Table.
+    :param test: Whether to use a tmp path for variant QC tests.
+    :param environment: Environment to use. Default is "batch". Must be one of "rwb",
+        "batch", or "dataproc".
+    :return: VersionedTableResource for the score bin Table.
+    """
+    _validate_model_id(model_id)
+    return VersionedTableResource(
+        CURRENT_VARIANT_QC_RESULT_VERSION,
+        {
+            version: TableResource(
+                f"{_variant_qc_root(version, test=test, environment=environment)}/score_bins/gnomad.genomes.v{version}.{model_id}.{'aggregated' if aggregated else 'bins'}.ht"
+            )
+            for version in VARIANT_QC_RESULT_VERSIONS
+        },
+    )
+
+
+def get_binned_concordance(
+    model_id: str,
+    truth_sample: str,
+    test: bool = False,
+    environment: str = "batch",
+) -> VersionedTableResource:
+    """
+    Get the Table of truth sample concordance (TP, FP, FN) by score bin.
+
+    :param model_id: Model ID of the variant QC run. Must start with ``rf_``,
+        ``vqsr_``, or ``if_``.
+    :param truth_sample: Name of the truth sample, a key of `TRUTH_SAMPLES`.
+    :param test: Whether to use a tmp path for variant QC tests.
+    :param environment: Environment to use. Default is "batch". Must be one of "rwb",
+        "batch", or "dataproc".
+    :return: VersionedTableResource for the binned concordance Table.
+    """
+    _validate_model_id(model_id)
+    return VersionedTableResource(
+        CURRENT_VARIANT_QC_RESULT_VERSION,
+        {
+            version: TableResource(
+                f"{_variant_qc_root(version, test=test, environment=environment)}/binned_concordance/gnomad.genomes.v{version}.{truth_sample}.{model_id}.binned_concordance.ht"
             )
             for version in VARIANT_QC_RESULT_VERSIONS
         },
